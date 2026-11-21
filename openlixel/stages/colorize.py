@@ -170,39 +170,67 @@ def run(ctx):
                 futs.append(pool.submit(_decode, image_source(ctx, c2, f2), dev))
             yield k, c, t, f, img
 
-    # ---- pass 1: best observation score of every point + exposure gains (subset)
+    # ---- pass A: visibility of every image, computed once (geometry only, no image decoding)
+    # and cached compactly in host memory (12 bytes per observation) for passes B and C
     best = torch.full((N,), float("inf"), device=dev)
-    gains = np.ones(len(jobs))
-    rng = np.random.default_rng(0)
-    sub = torch.zeros(N, dtype=torch.bool, device=dev)
-    sub[torch.as_tensor(rng.choice(N, min(N, 3_000_000), replace=False), device=dev)] = True
-    oi, op, ol = [], [], []
-    for k, c, t, f, img in images_iter(jobs):
+    cache = [None] * len(jobs)
+    for k, (c, t, f) in enumerate(jobs):
         r = proj.observe(c, t, f)
         if r is None:
             continue
         idx, sc, ui, vi = r
         best.scatter_reduce_(0, idx, sc, reduce="amin")
-        if cfg["exposure_balance"]:
-            s = sub[idx]
-            px = img[:, vi[s], ui[s]].float()
-            lum = (0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2])
-            oi.append(np.full(int(s.sum()), k)); op.append(idx[s].cpu().numpy()); ol.append(lum.cpu().numpy())
-    if oi:
-        gains = solve_gains(np.concatenate(oi), np.concatenate(op), np.concatenate(ol), len(jobs))
-        log(f"exposure gains: min {gains.min():.2f} median {np.median(gains):.2f} max {gains.max():.2f}")
+        cache[k] = tuple(x.cpu().pin_memory() if dev.type == "cuda" else x.cpu()
+                         for x in (idx.int(), sc.float(), ui.short(), vi.short()))
 
-    # ---- pass 2: blend every view scoring within `blend_margin` of the point's best view,
+    def cached(k):
+        if cache[k] is None:
+            return None
+        idx, sc, ui, vi = (x.to(dev, non_blocking=True) for x in cache[k])
+        return idx.long(), sc, ui.long(), vi.long()
+
+    # ---- pass B: exposure gains from every `gain_stride`-th image (exposure varies smoothly),
+    # interpolated in time for the others
+    gains = np.ones(len(jobs))
+    if cfg["exposure_balance"]:
+        stride = max(1, int(cfg.get("gain_stride", 3)))
+        sel = list(range(0, len(jobs), stride))
+        rng = np.random.default_rng(0)
+        sub = torch.zeros(N, dtype=torch.bool, device=dev)
+        sub[torch.as_tensor(rng.choice(N, min(N, 3_000_000), replace=False), device=dev)] = True
+        oi, op, ol = [], [], []
+        for k, c, t, f, img in images_iter([jobs[i] for i in sel]):
+            r = cached(sel[k])
+            if r is None:
+                continue
+            idx, _, ui, vi = r
+            s_ = sub[idx]
+            px = img[:, vi[s_], ui[s_]].float()
+            lum = (0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2])
+            oi.append(np.full(int(s_.sum()), k)); op.append(idx[s_].cpu().numpy()); ol.append(lum.cpu().numpy())
+        if oi:
+            g_sub = solve_gains(np.concatenate(oi), np.concatenate(op), np.concatenate(ol), len(sel))
+            lg_sub = np.log(g_sub)
+            for cam in {j[0] for j in jobs}:
+                ks = [n for n, i in enumerate(sel) if jobs[i][0] == cam]
+                ka = [i for i, j in enumerate(jobs) if j[0] == cam]
+                if ks:
+                    gains[ka] = np.exp(np.interp([jobs[i][1] for i in ka], [jobs[sel[n]][1] for n in ks], lg_sub[ks]))
+            log(f"exposure gains ({len(sel)} images): min {gains.min():.2f} median {np.median(gains):.2f} "
+                f"max {gains.max():.2f}")
+
+    # ---- pass C: blend every view scoring within `blend_margin` of the point's best view,
     # weighted by exp(-(score - best) / blend_tau): sharp, near-axis views dominate, but a
     # single noisy/misregistered image can no longer decide a point's colour on its own.
     margin, tau = cfg.get("blend_margin", 0.15), cfg.get("blend_tau", 0.05)
     acc = torch.zeros((N, 3), dtype=torch.float32, device=dev)
     wsum = torch.zeros(N, dtype=torch.float32, device=dev)
     for k, c, t, f, img in images_iter(jobs):
-        r = proj.observe(c, t, f)
+        r = cached(k)
         if r is None:
             continue
         idx, sc, ui, vi = r
+        cache[k] = None                                              # free host memory as we go
         rel = sc - best[idx]
         use = rel <= margin
         idx, rel, ui, vi = idx[use], rel[use], ui[use], vi[use]

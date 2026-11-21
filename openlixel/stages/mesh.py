@@ -25,13 +25,28 @@ def _unhash(h):
     return torch.stack([(h >> 42) & 0x1FFFFF, (h >> 21) & 0x1FFFFF, h & 0x1FFFFF], 1) - off
 
 
-def tsdf_fuse(xyz, origin, voxel, trunc, device, batch=1_500_000):
+def tsdf_fuse(xyz, origin, voxel, trunc, device, batch=2_000_000, merge_every=150_000_000):
+    hash_keys = _hash
     import torch
     n = int(np.ceil(trunc / voxel))
     steps = torch.arange(-n, n + 1, device=device, dtype=torch.float32) * voxel   # + = behind surface
     keys = torch.empty(0, dtype=torch.int64, device=device)
     sdf = torch.empty(0, dtype=torch.float32, device=device)
     w = torch.empty(0, dtype=torch.float32, device=device)
+    pk, ps, pw, pend = [], [], [], 0
+
+    def merge():
+        nonlocal keys, sdf, w, pk, ps, pw, pend
+        if not pk:
+            return
+        k_ = torch.cat([keys] + pk)
+        s_ = torch.cat([sdf] + ps)
+        w_ = torch.cat([w] + pw)
+        keys, inv = torch.unique(k_, return_inverse=True)
+        sdf = torch.zeros(len(keys), device=device).index_add_(0, inv, s_)
+        w = torch.zeros(len(keys), device=device).index_add_(0, inv, w_)
+        pk, ps, pw, pend = [], [], [], 0
+
     for s in range(0, len(xyz), batch):
         p = torch.as_tensor(xyz[s:s + batch], dtype=torch.float32, device=device)
         o = torch.as_tensor(origin[s:s + batch], dtype=torch.float32, device=device)
@@ -43,18 +58,17 @@ def tsdf_fuse(xyz, origin, voxel, trunc, device, batch=1_500_000):
         val = (-steps).view(1, -1).expand(len(p), -1).clamp(-trunc, trunc) / trunc
         # samples behind the surface count less (they may be inside thin objects)
         wt = torch.where(steps.view(1, -1) > 0, 1.0 - steps.view(1, -1) / (trunc + voxel), 1.0).expand(len(p), -1)
-        k = _hash(torch.floor(smp[ok] / voxel).to(torch.int64))
-        keys = torch.cat([keys, k])
-        sdf = torch.cat([sdf, (val * wt)[ok]])
-        w = torch.cat([w, wt[ok]])
-        keys, inv = torch.unique(keys, return_inverse=True)
-        sdf = torch.zeros(len(keys), device=device).index_add_(0, inv, sdf)
-        w = torch.zeros(len(keys), device=device).index_add_(0, inv, w)
+        pk.append(hash_keys(torch.floor(smp[ok] / voxel).to(torch.int64)))
+        ps.append((val * wt)[ok])
+        pw.append(wt[ok])
+        pend += len(pk[-1])
+        if pend > merge_every:                       # merge rarely: each merge sorts everything
+            merge()
+    merge()
     return keys, sdf / w.clamp_min(1e-6), w
 
 
 def extract_mesh(keys, tsdf, w, voxel, min_weight, block=192):
-    import torch
     from skimage.measure import marching_cubes
     good = w >= min_weight
     k = _unhash(keys[good]).cpu().numpy()
@@ -63,12 +77,7 @@ def extract_mesh(keys, tsdf, w, voxel, min_weight, block=192):
     k -= lo
     bid = k // block
     ub, inv = np.unique(bid, axis=0, return_inverse=True)
-    verts, faces = [], []
-    nv = 0
-    order = np.argsort(inv)
-    bounds = np.flatnonzero(np.diff(inv[order])) + 1
-    groups = np.split(order, bounds)
-    for b, g in zip(ub, groups):
+    def one(b):
         o = b * block
         # include a 1-voxel apron from neighbours so blocks join seamlessly
         sel = np.all((k >= o - 1) & (k <= o + block), axis=1)
@@ -78,12 +87,18 @@ def extract_mesh(keys, tsdf, w, voxel, min_weight, block=192):
         vol[kk[:, 0], kk[:, 1], kk[:, 2]] = v[sel]
         mask[kk[:, 0], kk[:, 1], kk[:, 2]] = True
         if mask.sum() < 8 or vol[mask].min() > 0 or vol[mask].max() < 0:
-            continue
+            return None
         try:
             vv, ff, _, _ = marching_cubes(vol, 0.0, mask=mask)
         except (ValueError, RuntimeError):
-            continue
-        vv = (vv + (o - 1) + lo + 0.5) * voxel
+            return None
+        return (vv + (o - 1) + lo + 0.5) * voxel, ff
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(min(16, os.cpu_count() or 4)) as ex:
+        parts = [r for r in ex.map(one, ub) if r is not None]
+    verts, faces, nv = [], [], 0
+    for vv, ff in parts:
         verts.append(vv)
         faces.append(ff + nv)
         nv += len(vv)

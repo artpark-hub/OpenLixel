@@ -11,6 +11,28 @@ from ..util import log, write_json
 NAME = "pano"
 
 
+def fill_holes(img, valid, k=9, max_iter=40):
+    """Fill invalid pixels on the GPU by repeated normalised box filtering from valid ones."""
+    import torch.nn.functional as Fn
+    v = valid.float()[None, None]
+    x = (img.permute(2, 0, 1)[None] * v)
+    for _ in range(max_iter):
+        if bool(v.min() > 0):
+            break
+        num = Fn.avg_pool2d(x, k, 1, k // 2, count_include_pad=False)
+        den = Fn.avg_pool2d(v, k, 1, k // 2, count_include_pad=False)
+        newv = (den > 0).float()
+        fill = num / den.clamp_min(1e-6)
+        x = x * v + fill * (1 - v) * newv
+        v = torch_max(v, newv)
+    return x[0].permute(1, 2, 0)
+
+
+def torch_max(a, b):
+    import torch
+    return torch.maximum(a, b)
+
+
 def run(ctx):
     import cv2
     import torch
@@ -39,6 +61,8 @@ def run(ctx):
     t0, f0 = imgs[cams[0]["name"]]
     t1, f1 = imgs[cams[1]["name"]]
     rows = []
+    from concurrent.futures import ThreadPoolExecutor
+    writer = ThreadPoolExecutor(8)
     for i in range(0, len(t0), cfg["every"]):
         j = int(np.argmin(np.abs(t1 - t0[i])))
         if abs(t1[j] - t0[i]) > 0.05 or t0[i] < traj.t[0] or t0[i] > traj.t[-1]:
@@ -64,16 +88,15 @@ def run(ctx):
             wt = inside.float() * (lim - th).clamp(0, np.radians(cfg.get("feather_deg", 6.0))).float()
             acc += col * wt.unsqueeze(1)
             wsum += wt
-        pano = (acc / wsum.clamp_min(1e-6).unsqueeze(1)).clamp(0, 255).byte().view(H, W, 3).cpu().numpy()
+        img_t = (acc / wsum.clamp_min(1e-6).unsqueeze(1)).view(H, W, 3)
         if cfg.get("fill_seams", True):
-            # the ~2 deg band seen by neither lens (both at their rims): cosmetic inpainting
-            hole = (wsum.view(H, W) <= 0).cpu().numpy().astype(np.uint8)
-            if hole.any():
-                pano = cv2.inpaint(np.ascontiguousarray(pano), hole, 5, cv2.INPAINT_TELEA)
+            img_t = fill_holes(img_t, wsum.view(H, W) > 0)            # ~2 deg band seen by neither lens
+        pano = img_t.clamp(0, 255).byte().cpu().numpy()
         fn = os.path.join(out_dir, f"{t0[i]:.6f}.jpg")
-        cv2.imwrite(fn, pano[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
+        writer.submit(cv2.imwrite, fn, np.ascontiguousarray(pano[:, :, ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 92])
         p = T_wb[:3, 3]
         rows.append((t0[i], *p, yaw))
+    writer.shutdown()
     np.savetxt(os.path.join(out_dir, "poses.csv"), np.array(rows), delimiter=",", fmt="%.6f",
                header="t,x,y,z,yaw (pano frame: z up, x = scanner heading)")
     log(f"{len(rows)} panoramas -> {out_dir}")

@@ -2,7 +2,6 @@
 import csv
 import os
 import re
-import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -93,11 +92,15 @@ def run(ctx):
     if cfg.get("images", True):
         img_dir = os.path.join(out, "images")
         rows = []
-        for cam, aus in xb.h264_streams().items():
-            n = decode_h264(aus, os.path.join(img_dir, cam), cfg.get("jpeg_quality", 95))
-            ncam[cam] = n
-            rows += [(cam, f"{ts:.6f}", f"images/{cam}/{ts:.6f}.jpg") for ts, _ in aus[:n]]
-            log(f"camera {cam}: {n} frames")
+        streams = xb.h264_streams()
+        with ThreadPoolExecutor(len(streams) or 1) as ex:          # decode the cameras concurrently
+            futs = {cam: ex.submit(decode_h264, aus, os.path.join(img_dir, cam), cfg.get("jpeg_quality", 95), 8)
+                    for cam, aus in streams.items()}
+            for cam, aus in streams.items():
+                n = futs[cam].result()
+                ncam[cam] = n
+                rows += [(cam, f"{ts:.6f}", f"images/{cam}/{ts:.6f}.jpg") for ts, _ in aus[:n]]
+                log(f"camera {cam}: {n} frames")
         with open(os.path.join(img_dir, "index.csv"), "w", newline="") as f:
             csv.writer(f).writerows([("camera", "t", "file")] + rows)
 

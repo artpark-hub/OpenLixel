@@ -5,11 +5,18 @@ import time
 
 import numpy as np
 
-_T0 = time.time()
+_T0 = float(os.environ.get("OPENLIXEL_T0", time.time()))   # shared by parallel stage processes
+_TAG = ""
+
+
+def set_tag(tag):
+    global _TAG
+    _TAG = tag
 
 
 def log(*a):
-    print(f"[openlixel {time.time() - _T0:7.1f}s]", *a, flush=True)
+    tag = f" {_TAG:>8s}" if _TAG else ""
+    print(f"[openlixel {time.time() - _T0:7.1f}s{tag}]", *a, flush=True)
 
 
 class Timer:

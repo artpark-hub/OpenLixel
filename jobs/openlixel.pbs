@@ -3,7 +3,7 @@
 #   cd openlixel && qsub -v XBIN=/path/scan.xbin,OUT=/path/work,ARGS="--extras" jobs/openlixel.pbs
 #   CPU only (no GPU free):  qsub -l select=1:ncpus=16:ngpus=0:mem=128gb -v ... jobs/openlixel.pbs
 #PBS -N openlixel
-#PBS -l select=1:ncpus=16:ngpus=1:mem=192gb
+#PBS -l select=1:ncpus=32:ngpus=1:mem=256gb
 #PBS -l walltime=06:00:00
 #PBS -q workq
 #PBS -j oe
@@ -16,7 +16,7 @@ OUT=${OUT:?set OUT}; XBIN=${XBIN:?set XBIN}; ARGS=${ARGS:-}
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/pipeline.log") 2>&1
 echo "[$(date)] $(hostname) GPU=${CUDA_VISIBLE_DEVICES:-none} job=${PBS_JOBID:-}"
-export OMP_NUM_THREADS=${NCPUS:-16} NUMBA_CACHE_DIR=$ROOT/.cache/numba YOLO_CONFIG_DIR=$ROOT/.cache/ultralytics
+export OMP_NUM_THREADS=${NCPUS:-32} NUMBA_CACHE_DIR=$ROOT/.cache/numba YOLO_CONFIG_DIR=$ROOT/.cache/ultralytics
 cd "$ROOT"
 env/bin/python -m openlixel run "$XBIN" -o "$OUT" $ARGS
 rc=$?

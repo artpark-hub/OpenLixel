@@ -95,7 +95,8 @@ def run(ctx):
     run = lambda cmd: containers.run(cont, cmd, {ws: "/ws"}, logf, gpu=gpu)
     run(f"colmap feature_extractor --database_path /ws/database.db --image_path /ws/images "
         f"--ImageReader.mask_path /ws/masks --ImageReader.camera_model PINHOLE "
-        f"--ImageReader.single_camera_per_folder 1 --FeatureExtraction.use_gpu {G}")
+        f"--ImageReader.single_camera_per_folder 1 --FeatureExtraction.use_gpu {G} "
+        f"--SiftExtraction.max_num_features {cfg.get('sift_features', 4096)}")
 
     # fix the intrinsics to the virtual pinhole cameras
     con = sqlite3.connect(db)
@@ -112,7 +113,10 @@ def run(ctx):
     con.commit()
     con.close()
 
-    run(f"colmap sequential_matcher --database_path /ws/database.db --SequentialMatching.overlap 12 "
+    # poses are known from the lidar, so short-baseline neighbours are enough to triangulate
+    run(f"colmap sequential_matcher --database_path /ws/database.db "
+        f"--SequentialMatching.overlap {cfg.get('overlap', 6)} --SequentialMatching.quadratic_overlap 0 "
+        f"--TwoViewGeometry.max_num_trials {cfg.get('ransac_trials', 1000)} --TwoViewGeometry.min_inlier_ratio 0.25 "
         f"--FeatureMatching.use_gpu {G}")
 
     # known-pose model

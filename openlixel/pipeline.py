@@ -1,7 +1,10 @@
-"""Pipeline runner: executes stages in order with resumable, per-stage output folders."""
+"""Pipeline runner: a dependency-aware scheduler. Stages run as soon as everything they
+read is finished, several at a time (separate processes sharing the GPU), with resumable
+per-stage output folders."""
 import hashlib
 import importlib
 import json
+import multiprocessing as mp
 import os
 import time
 import traceback
@@ -20,6 +23,8 @@ class Context:
         self.project_root = PROJECT_ROOT
         os.makedirs(self.work, exist_ok=True)
         self._device = None
+        # stages whose outputs downstream stages may use: enabled in the config or requested
+        self.active = {k for k, v in cfg.get("stages", {}).items() if v}
 
     def stage_dir(self, name, create=True):
         idx = STAGES.index(name) + 1 if name in STAGES else 99
@@ -47,7 +52,7 @@ class Context:
         order = ["upsample", "colorize", "denoise", "filter", "dynamic", "mapbuild"]
         i0 = STAGES.index(before)
         for s in order:
-            if STAGES.index(s) < i0 and self.has(s):
+            if s in self.active and STAGES.index(s) < i0 and self.has(s):
                 d = os.path.join(self.stage_dir(s, create=False), "cloud")
                 if os.path.isdir(d):
                     return d, s
@@ -66,7 +71,8 @@ DEPS = {
     "sfm": ["images", "slam"],
     "colorize": ["denoise", "filter", "dynamic", "sfm", "images"], "upsample": ["colorize", "denoise", "filter"],
     "georef": ["slam", "ingest"],
-    "export": ["upsample", "colorize", "denoise", "filter", "dynamic", "georef"], "mesh": ["export"], "pano": ["images", "slam"],
+    "export": ["upsample", "colorize", "denoise", "filter", "dynamic", "georef"],
+    "mesh": ["upsample", "colorize", "mapbuild"], "pano": ["images", "slam"],
 }
 
 
@@ -74,44 +80,126 @@ def _marker(ctx, name):
     return os.path.join(ctx.stage_dir(name, create=False), ".done")
 
 
+# launch order when several stages are ready: longest dependency chain first
+PRIORITY = ["ingest", "slam", "images", "mapbuild", "dynamic", "filter", "denoise", "sfm", "colorize",
+            "upsample", "georef", "export", "mesh", "pano"]
+
+
+def _is_fresh(ctx, name, force, active):
+    marker = _marker(ctx, name)
+    if name in force or "all" in force or not os.path.exists(marker):
+        return False
+    if open(marker).read().strip() != _fingerprint(ctx, name):
+        return False
+    mt = os.path.getmtime(marker)
+    for dep in DEPS.get(name, []):
+        dm = _marker(ctx, dep)
+        if dep in active and os.path.exists(dm) and os.path.getmtime(dm) > mt:
+            return False
+    return True
+
+
+def _run_stage(xbin, work, cfg, active, name):
+    """Runs one stage (in a child process when stages run in parallel)."""
+    from . import util
+    util.set_tag(name)
+    ctx = Context(xbin, work, cfg)
+    ctx.active = set(active)
+    marker = _marker(ctx, name)
+    if os.path.exists(marker):
+        os.remove(marker)
+    ctx.stage_dir(name)
+    mod = importlib.import_module(f".stages.{name}", __package__)
+    try:
+        mod.run(ctx)
+    except Exception:
+        traceback.print_exc()
+        raise
+    open(marker, "w").write(_fingerprint(ctx, name))
+
+
+def _child(xbin, work, cfg, active, name):
+    try:
+        _run_stage(xbin, work, cfg, active, name)
+    except Exception:
+        os._exit(1)
+
+
 def run_pipeline(ctx, only=None, force=(), until=None):
     enabled = [s for s in STAGES if (only and s in only) or (not only and ctx.cfg["stages"].get(s))]
     if until:
         enabled = [s for s in enabled if STAGES.index(s) <= STAGES.index(until)]
+    ctx.active |= set(enabled)
+    en = set(enabled)
+    par = max(1, int(ctx.cfg.get("parallel", 3)))
     log(f"work dir {ctx.work}")
-    log("stages: " + " -> ".join(enabled))
-    report = {}
-    for name in enabled:
-        d = ctx.stage_dir(name)
-        marker = os.path.join(d, ".done")
-        fp = _fingerprint(ctx, name)
-        fresh = (os.path.exists(marker) and open(marker).read().strip() == fp
-                 and name not in force and "all" not in force)
-        if fresh:
-            mt = os.path.getmtime(marker)
-            for dep in DEPS.get(name, []):
-                dm = _marker(ctx, dep)
-                if os.path.exists(dm) and os.path.getmtime(dm) > mt:
-                    fresh = False
-        if fresh:
-            log(f"== {name}: up to date, skipping")
-            report[name] = "cached"
-            continue
-        if os.path.exists(marker):
-            os.remove(marker)
-        log(f"== {name}")
-        t0 = time.time()
-        mod = importlib.import_module(f".stages.{name}", __package__)
-        try:
-            mod.run(ctx)
-        except Exception:
-            traceback.print_exc()
-            log(f"!! stage {name} failed")
-            report[name] = "failed"
-            write_json(os.path.join(ctx.work, "report.json"), report)
-            raise
-        open(marker, "w").write(fp)
-        report[name] = f"{time.time() - t0:.1f}s"
-        log(f"== {name} done in {time.time() - t0:.1f}s")
+    log("stages: " + " -> ".join(enabled) + (f"  (up to {par} in parallel)" if par > 1 else ""))
+    os.environ["OPENLIXEL_T0"] = str(__import__("openlixel.util", fromlist=["_T0"])._T0)
+    spawn = mp.get_context("spawn")
+    pending = sorted(enabled, key=PRIORITY.index)
+    running, done, failed, report = {}, set(), set(), {}
+    t_all = time.time()
+    while pending or running:
+        for name in list(pending):
+            deps = [d for d in DEPS.get(name, []) if d in en]
+            if any(d in failed for d in deps):
+                pending.remove(name)
+                failed.add(name)
+                report[name] = "skipped (dependency failed)"
+                continue
+            if not all(d in done for d in deps):
+                continue
+            if _is_fresh(ctx, name, force, ctx.active):
+                pending.remove(name)
+                done.add(name)
+                report[name] = "cached"
+                log(f"== {name}: up to date, skipping")
+                continue
+            if len(running) >= par or failed:
+                continue
+            pending.remove(name)
+            log(f"== {name} started")
+            if par == 1:
+                t0 = time.time()
+                try:
+                    _run_stage(ctx.xbin, ctx.work, ctx.cfg, ctx.active, name)
+                except Exception:
+                    log(f"!! stage {name} failed")
+                    report[name] = "failed"
+                    write_json(os.path.join(ctx.work, "report.json"), report)
+                    raise
+                done.add(name)
+                report[name] = f"{time.time() - t0:.1f}s"
+                log(f"== {name} done in {time.time() - t0:.1f}s")
+            else:
+                p = spawn.Process(target=_child, args=(ctx.xbin, ctx.work, ctx.cfg, sorted(ctx.active), name))
+                p.start()
+                running[name] = (p, time.time())
+        for name, (p, t0) in list(running.items()):
+            if p.is_alive():
+                continue
+            p.join()
+            del running[name]
+            if p.exitcode == 0:
+                done.add(name)
+                report[name] = f"{time.time() - t0:.1f}s"
+                log(f"== {name} done in {time.time() - t0:.1f}s")
+            else:
+                failed.add(name)
+                report[name] = "failed"
+                log(f"!! stage {name} failed (exit {p.exitcode})")
+        if running:
+            time.sleep(0.5)
+        elif failed and pending:
+            for n in pending:
+                report[n] = "skipped (earlier stage failed)"
+            pending = []
+        elif pending and not any(all(d in done for d in DEPS.get(n, []) if d in en) for n in pending) and not failed:
+            raise RuntimeError(f"unsatisfiable stage dependencies: {pending}")
+    report["_wall_clock"] = f"{time.time() - t_all:.1f}s"
     write_json(os.path.join(ctx.work, "report.json"), report)
+    log(f"pipeline finished in {time.time() - t_all:.1f}s")
+    bad = [k for k, v in report.items() if v == "failed"]
+    if bad:
+        raise RuntimeError(f"stages failed: {', '.join(bad)}")
     return report

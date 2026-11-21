@@ -23,6 +23,7 @@ STAGES = [
 
 DEFAULTS = {
     "device": "auto",
+    "parallel": 3,                  # stages running at once (they share CPU and GPU); 1 = sequential
     "stages": {"ingest": True, "images": True, "slam": True, "mapbuild": True, "dynamic": True,
                "filter": True, "denoise": True, "sfm": False, "colorize": True, "upsample": False, "georef": True, "export": True,
                "mesh": False, "pano": False},
@@ -58,7 +59,7 @@ DEFAULTS = {
     "mapbuild": {"min_range": 0.5, "max_range": 120.0, "every": 1, "voxel": 0.0,
                  "trajectory": "slam"},   # slam | onboard
     "dynamic": {"resolution": 0.1, "d_s": 0.2, "d_p": 2, "every": 1, "max_range": 60.0,
-                "threads": 16},
+                "threads": 0},                       # 0 = all available cores
     "filter": {
         "outlier": True, "voxel": 0.05, "min_neighbors": 6,   # 3x3x3-voxel density test (GPU)
         "sor": True, "sor_k": 16, "sor_std": 2.5,             # statistical outlier removal (GPU kNN)
@@ -70,10 +71,10 @@ DEFAULTS = {
     # patches (walls ~5 mm, but furniture/clutter starts to move a few mm). preset "off" disables.
     "denoise": {"preset": "normal", "k": 64, "cell": 0.15, "support_voxel": 0.02, "sigma": 0.08,
                 "sv_full": 0.04, "sv_none": 0.10, "max_move": 0.03, "iters": 2},
-    "sfm": {"every": 4, "matcher": "sequential", "pinhole_width": 1600, "pinhole_fov_deg": 110, "max_correction_m": 0.10,
+    "sfm": {"every": 4, "matcher": "sequential", "sift_features": 4096, "overlap": 6, "ransac_trials": 1000, "pinhole_width": 1600, "pinhole_fov_deg": 110, "max_correction_m": 0.10,
             "max_correction_deg": 2.0, "container": ""},
     "colorize": {"window": 1.5, "max_dist": 40.0, "max_theta_deg": 85.0, "exposure_balance": True,
-                 "blend_margin": 0.15, "blend_tau": 0.05,
+                 "blend_margin": 0.15, "blend_tau": 0.05, "gain_stride": 3,
                  "depth_buffer_scale": 8, "occlusion_tol": 0.03, "batch_images": 8},
     "upsample": {"voxel": 0.02, "radius": 0.06, "min_planarity": 0.6, "max_new_ratio": 1.0},
     "georef": {"status": [4], "min_fixes": 10, "max_sigma": 0.10, "min_span_m": 5.0, "max_rms_m": 0.20,
