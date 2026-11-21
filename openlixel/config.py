@@ -20,6 +20,7 @@ STAGES = [
     "mesh",        # extra: TSDF mesh
     "pano",        # extra: 360 panoramas
     "splat",       # extra: 3D Gaussian Splatting (gsplat), lidar-initialised
+    "publish",     # web viewer (3D Tiles + SPZ), SPZ, OpenUSD scene - from output/ only
 ]
 
 DEFAULTS = {
@@ -27,7 +28,7 @@ DEFAULTS = {
     "parallel": 3,                  # stages running at once (they share CPU and GPU); 1 = sequential
     "stages": {"ingest": True, "images": True, "slam": True, "mapbuild": True, "dynamic": True,
                "filter": True, "denoise": True, "sfm": False, "colorize": True, "upsample": False, "georef": True, "export": True,
-               "mesh": False, "pano": False, "splat": False},
+               "mesh": False, "pano": False, "splat": False, "publish": True},
     "ingest": {"images": True, "jpeg_quality": 95, "verify_crc": False},
     "images": {
         "auto_mask": True,          # mask scanner body / lens vignette from image statistics
@@ -95,6 +96,9 @@ DEFAULTS = {
               # Gaussians off the lidar surfaces (held-out PSNR fell over training); 10x lower means lr
               "strategy": "default", "means_lr_scale": 0.1, "init_opacity": 0.1},
     "pano": {"every": 10, "width": 4096, "max_theta_deg": 88.0, "feather_deg": 6.0},
+    "publish": {"title": "", "tiles": True, "tiles_max_points": 50_000, "tiles_res": 128,
+                "spz": True, "web_mesh": True, "web_mesh_faces": 1_200_000, "trajectory_points": 5000,
+                "usd": True, "usd_points": True, "usd_points_voxel": 0.01, "usd_mesh": True, "usd_splat": True},
 }
 
 

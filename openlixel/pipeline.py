@@ -74,6 +74,7 @@ DEPS = {
     "export": ["upsample", "colorize", "denoise", "filter", "dynamic", "georef"],
     "mesh": ["upsample", "colorize", "mapbuild"],
     "splat": ["upsample", "colorize", "sfm", "images", "slam"], "pano": ["images", "slam"],
+    "publish": ["export", "mesh", "splat", "pano"],
 }
 
 
@@ -83,7 +84,7 @@ def _marker(ctx, name):
 
 # launch order when several stages are ready: longest dependency chain first
 PRIORITY = ["ingest", "slam", "images", "mapbuild", "dynamic", "filter", "denoise", "sfm", "colorize",
-            "upsample", "georef", "export", "mesh", "splat", "pano"]
+            "upsample", "georef", "export", "mesh", "splat", "pano", "publish"]
 
 
 def _is_fresh(ctx, name, force, active):

@@ -3,13 +3,14 @@
 # OpenLixel
 
 **Open-source, GPU-accelerated processing for XGRIDS Lixel K1 scans on Linux.**<br>
-Give it a `.xbin`, get back a cleaned, coloured, georeferenced LAS point cloud.<br>
+Give it a `.xbin`, get back a cleaned, coloured, georeferenced LAS point cloud,<br>
+plus a shareable web viewer, 3D Tiles, Gaussian splats and an OpenUSD scene.<br>
 No vendor software, no Windows.
 
 ![Linux](https://img.shields.io/badge/Linux-native-2ea44f?logo=linux&logoColor=white)
 ![CUDA](https://img.shields.io/badge/GPU-CUDA%2012-76b900?logo=nvidia&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-3776ab?logo=python&logoColor=white)
-![Output](https://img.shields.io/badge/output-LAS%201.4%20%7C%20LAZ%20%7C%20PLY-orange)
+![Output](https://img.shields.io/badge/output-LAS%20%7C%20E57%20%7C%203D%20Tiles%20%7C%20SPZ%20%7C%20USD-orange)
 
 <img src="docs/media/hero_orbit.gif" width="760" alt="Fly-around of a coloured OpenLixel map of an industrial hall">
 
@@ -30,6 +31,8 @@ No vendor software, no Windows.
 | 🚶 **Moving objects removed** | People, the operator and vehicles are detected in 3D (DUFOMap) and in images (YOLO11) and kept out of the map |
 | ⚡ **Fast** | A 9-minute, 106 M-point scan, every stage included, in **6.8 min on one GPU** (stages run in parallel); everything also runs on CPU |
 | 🌍 **Georeferenced** | RTK fixes put the map in UTM/EPSG coordinates (0.7 cm worst error on a synthetic test) |
+| 🌐 **Share it** | Every run ends with a static web viewer: streamed point cloud, Gaussian splat, mesh, scan path, distance/height measurements and links to a saved view. Copy the folder to any web host ([below](#share-and-interoperate)) |
+| 🔗 **Open formats** | OGC **3D Tiles** (Cesium, Unreal/Unity), **SPZ** + PLY splats (SuperSplat, Spark, LCC Studio import), **OpenUSD** with the native Gaussian-splat schema (Omniverse, Isaac Sim), E57 |
 | 🔓 **Fully open** | Clean-room `.xbin` reader plus GLIM, DUFOMap, COLMAP and YOLO; nothing from the vendor's software is used |
 
 ## Quick start
@@ -41,7 +44,8 @@ bash setup/install.sh                          # Python env, GLIM + COLMAP conta
 
 env/bin/python -m openlixel run /data/scan.xbin -o work/          # -> work/output/map.las
 env/bin/python -m openlixel run /data/scan.xbin -o work/ --extras # + camera refinement, mesh, 360 panoramas
-env/bin/python -m openlixel run /data/scan.xbin -o work/ --splat  # + 3D Gaussian splat (output/splat.ply)
+env/bin/python -m openlixel run /data/scan.xbin -o work/ --splat  # + 3D Gaussian splat (output/splat.ply/.spz)
+env/bin/python -m openlixel serve work/                           # open the web viewer at http://127.0.0.1:8000
 ```
 
 On a PBS cluster: `qsub -v XBIN=/data/scan.xbin,OUT=/data/work,ARGS="--extras" jobs/openlixel.pbs`.
@@ -69,13 +73,17 @@ flowchart LR
     EX --> ME["<b>13 mesh</b> ·opt<br/>GPU TSDF"]
     IMG --> PA["<b>14 pano</b> ·opt<br/>360° stitching"]
     CO --> SP["<b>15 splat</b> ·opt<br/>gsplat 3DGS<br/>lidar-initialised"]
+    EX --> PU["<b>16 publish</b><br/>web viewer · 3D Tiles<br/>SPZ · OpenUSD"]
+    ME --> PU
+    SP --> PU
+    PU --> WEB[("web/ · tiles<br/>splat.spz · scene.usdc")]
 
     classDef gpu fill:#1f6f3f,stroke:#3fb950,color:#fff
     classDef cpu fill:#30363d,stroke:#8b949e,color:#fff
     classDef io fill:#0d419d,stroke:#58a6ff,color:#fff
     class IMG,SL,MB,FI,DN,SF,CO,ME,PA,SP gpu
-    class IN,DY,GE,EX cpu
-    class X,LAS io
+    class IN,DY,GE,EX,PU cpu
+    class X,LAS,WEB io
 ```
 
 <sub>Green: GPU stages. Every stage writes to `WORKDIR/NN_stage/` and is skipped on re-runs unless its settings or inputs changed, so you can tweak one step and re-run in seconds. GLIM and COLMAP run from their official CUDA containers via apptainer; the rest is Python/PyTorch.</sub>
@@ -97,6 +105,7 @@ flowchart LR
 | 13 | `mesh` | coloured triangle mesh *(optional)* | sparse GPU TSDF + marching cubes |
 | 14 | `pano` | gravity-levelled 360° panoramas *(optional)* | dual-fisheye stitching |
 | 15 | `splat` | 3D Gaussian Splatting *(optional, `--splat`)* | **gsplat**, lidar-initialised, standard densification, per-image exposure |
+| 16 | `publish` | web viewer, 3D Tiles, SPZ, OpenUSD scene (reads only `output/`) | octree LOD tiler, SPZ encoder, usd-core |
 | – | `fuse` | merges several processed scans | yaw search + FFT correlation, robust ICP |
 
 ## Results
@@ -240,6 +249,53 @@ export. The critical path is now ingest → SLAM → map chain → colour → ex
 
 <sub>*with multi-view blending before caching. `--set parallel=1` restores one-stage-at-a-time execution (useful on small GPUs); everything also runs with `--device cpu`.</sub>
 
+## Share and interoperate
+
+<img src="docs/media/viewer.jpg" alt="OpenLixel web viewer showing the industrial hall point cloud with a height measurement">
+
+<sub>The web viewer on the 395 m hall: 5.1 M of 27.7 M points streamed for this view, and a height measurement. Captured on a headless server with software rendering, hence the frame rate; a desktop GPU renders it in real time.</sub>
+
+The `publish` stage (on by default; `openlixel publish WORKDIR` re-runs it on any finished run)
+turns `output/` into shareable files:
+
+| File | Format | Opens in |
+|---|---|---|
+| `output/web/` | static web viewer (three.js) | any browser: `openlixel serve WORKDIR`, or copy the folder to any web host |
+| `output/web/data/tiles/tileset.json` | OGC **3D Tiles** 1.0 (`.pnts`, octree LOD, RGB + intensity + class) | CesiumJS, Cesium for Unreal / Unity, ArcGIS, 3DTilesRenderer |
+| `…/tiles/tileset_ecef.json` | the same tiles placed on the globe *(georeferenced runs)* | Cesium ion, Google-Earth-style globes |
+| `output/splat.spz` | **SPZ** Gaussian splat (Niantic's open format, ~12× smaller than PLY) | Spark and other SPZ viewers; LCC Studio imports PLY/SPZ |
+| `output/splat.ply` | standard 3DGS PLY | every splat tool |
+| `output/scene.usdc` | **OpenUSD**: map points + mesh + `ParticleField3DGaussianSplat` | Omniverse, Isaac Sim, usdview, Houdini; Blender (points/mesh) |
+| `output/map.las` / `.e57` / `mesh.ply` | LAS 1.4, ASTM E57, PLY | CloudCompare, QGIS, Revit/Recap, MeshLab |
+
+**Web viewer:** streams the full point cloud with level of detail. Colour by RGB, intensity,
+height or class. Shows the Gaussian splat ([Spark](https://sparkjs.dev)), mesh and scan
+path. Measures distance, height difference and point coordinates (in EPSG coordinates when
+georeferenced). *Copy link* saves the current view and layers in the URL. All libraries are
+vendored, so the folder works offline and on intranets. Publishing the 395 m hall (27.7 M
+points → 1,718 tiles, splat, mesh, USD) takes about 1.5 min on CPU.
+
+<table><tr>
+<td><img src="docs/media/viewer_splat.jpg" alt="Gaussian splat of the hall in the web viewer"></td>
+<td><img src="docs/media/viewer_points.jpg" alt="Streamed point cloud of the hall in the web viewer"></td>
+</tr><tr><td align="center"><sub>Gaussian splat (SPZ) in the browser</sub></td><td align="center"><sub>Point cloud (3D Tiles) from the same view</sub></td></tr></table>
+
+**Checks:**
+* The SPZ writer was decoded by an independent SPZ implementation (Rust `spz` package).
+  Every value is within one quantisation step.
+* Rendered with gsplat from 24 matching viewpoints, the SPZ matches the PLY at
+  **35.5 dB PSNR** (worst 33.3 dB). That is the format's normal quantisation loss, far below
+  the splat's own error against the photos (~24 dB).
+* The SPZ is converted to the format's y-up frame (positions, rotations, and the
+  spherical-harmonic colours rotated band by band), so it opens upright in spec-following
+  viewers.
+* Every 3D Tiles `.pnts` tile is re-read and checked for its header, 8-byte alignment,
+  point count and bounding box. The ECEF placement is exact to 0.02 mm across the scene.
+
+*Why not LCC?* XGRIDS' LCC splat format is published only as a partial spec under a custom
+licence (attribution, share-alike, a training-use restriction and PRC law). LCC Studio
+imports PLY and SPZ, so OpenLixel writes those instead.
+
 ## Limitations and roadmap
 
 * **Trajectory:** a joint lidar bundle adjustment (plane adjustment over all frames, on the
@@ -252,8 +308,11 @@ export. The critical path is now ingest → SLAM → map chain → colour → ex
   in shape fidelity, so it is optional.
 * **Georeferencing** is verified only on synthetic RTK fixes; none of the test scans had GNSS.
 * **Ground classification** depends on the lidar seeing the floor (weak in small rooms).
-* **Not implemented:** a GUI, control points, measurement tools and Lixel's LCC splat format
-  (we write standard 3DGS `.ply`). CloudCompare and SuperSplat open our outputs directly.
+* **Not implemented:** a desktop editing GUI (cropping, classifying, control points), area and
+  volume tools, and the native LCC format (see above). For editing, use CloudCompare (point
+  clouds) and SuperSplat (splats); both open our outputs directly.
+* **Large web meshes** are decimated to 1.2 M triangles for the browser
+  (`publish.web_mesh_faces`); USD and `mesh.ply` keep the full mesh.
 
 ## Usage
 
@@ -268,6 +327,9 @@ env/bin/python -m openlixel fuse work_a work_b -o fused                         
 env/bin/python -m openlixel run scan.xbin -o work --set export.e57=true        # also write map.e57
 env/bin/python -m openlixel info scan.xbin                                      # what is inside a scan
 env/bin/python -m openlixel report work                                         # (re)write work/output/report.html
+env/bin/python -m openlixel publish work                                        # (re)build web viewer, 3D Tiles, SPZ, USD
+env/bin/python -m openlixel serve work --host 0.0.0.0                           # share the viewer on your network
+env/bin/python -m openlixel spz splat.ply                                       # convert any 3DGS .ply to .spz
 ```
 
 All settings and defaults live in [`openlixel/config.py`](openlixel/config.py); override with
@@ -278,7 +340,8 @@ commas, so separate stage lists with `+` inside `ARGS`.
 time and classification), `map_1cm.las`, optional `map.e57`, `trajectory.txt` (TUM format, IMU
 frame), `summary.json`, **`report.html`** (a self-contained processing report: scan and device,
 per-stage results, accuracy indicators, timings, trajectory and preview images), and with
-`--extras` / `--splat` also `mesh.ply`, `panoramas/` and `splat.ply`.
+`--extras` / `--splat` also `mesh.ply`, `panoramas/`, `splat.ply` and `splat.spz`. The `publish`
+stage adds `web/` (viewer + 3D Tiles), `scene.usdc` and `splat.spz` ([details](#share-and-interoperate)).
 LAS classes: 1 unclassified, 2 ground (noise is dropped by default).
 
 **Georeferencing**: if the scan folder has the K1's `project_data/gnss.csv`, RTK-fixed records
@@ -341,7 +404,10 @@ et al., BSD-3), [COLMAP](https://github.com/colmap/colmap) (J. Schönberger, BSD
 [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) (AGPL-3.0),
 [Patchwork++](https://github.com/url-kaist/patchwork-plusplus) (BSD-2),
 [rosbags](https://gitlab.com/ternaris/rosbags), [laspy](https://github.com/laspy/laspy) and
-[PyTorch](https://pytorch.org). The people/vehicle segmentation stage is optional
+[PyTorch](https://pytorch.org). The web viewer vendors [three.js](https://threejs.org) (MIT),
+[Spark](https://sparkjs.dev) (MIT) and [3DTilesRenderer](https://github.com/NASA-AMMOS/3DTilesRendererJS)
+(Apache-2.0); USD export uses [OpenUSD](https://openusd.org) (`usd-core`, modified Apache 2.0 licence); the SPZ
+writer follows Niantic's [SPZ format](https://github.com/nianticlabs/spz) (MIT). The people/vehicle segmentation stage is optional
 (`--set images.segment=false`) if the AGPL licence of Ultralytics is a concern.
 
 *Lixel, Lixel Kity K1 and Lixel Studio are products of XGRIDS. OpenLixel is an independent

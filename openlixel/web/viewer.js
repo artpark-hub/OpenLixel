@@ -1,0 +1,391 @@
+// OpenLixel web viewer: streamed point cloud (OGC 3D Tiles), Gaussian splat (SPZ via Spark),
+// mesh (glTF) and scan path, with distance / height / point measurements.
+// Scene frame: the map frame (x right, y forward, z up, metres). Data described by data/scene.json.
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { TilesRenderer } from "3d-tiles-renderer";
+
+const $ = (id) => document.getElementById(id);
+const status = $("status");
+const view = $("view");
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x101317);
+view.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.05, 5000);
+camera.up.set(0, 0, 1);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.12;
+controls.screenSpacePanning = true;
+
+let S = null;            // scene.json
+let tiles = null, splat = null, mesh = null, traj = null;
+let bboxCentre = new THREE.Vector3(), bboxSize = 10;
+
+// ---------------------------------------------------------------- point material
+// One shared shader for every tile: colour by RGB / intensity / height / class.
+const pointMat = new THREE.ShaderMaterial({
+  vertexColors: true,
+  uniforms: {
+    uSize: { value: 2.0 }, uMode: { value: 0 }, uZ: { value: new THREE.Vector2(0, 3) },
+    uI: { value: new THREE.Vector2(0, 65535) },
+  },
+  vertexShader: /* glsl */ `
+    uniform float uSize; uniform int uMode; uniform vec2 uZ; uniform vec2 uI;
+    attribute float intensity; attribute float cls;
+    varying vec3 vC;
+    vec3 turbo(float x) {            // polynomial fit of the Turbo colormap (Google, Apache-2.0)
+      x = clamp(x, 0.0, 1.0);
+      vec4 v4 = vec4(1.0, x, x * x, x * x * x); vec2 v2 = v4.zw * v4.z;
+      return vec3(
+        dot(v4, vec4(0.13572138, 4.61539260, -42.66032258, 132.13108234)) + dot(v2, vec2(-152.94239396, 59.28637943)),
+        dot(v4, vec4(0.09140261, 2.19418839, 4.84296658, -14.18503333)) + dot(v2, vec2(4.27729857, 2.82956604)),
+        dot(v4, vec4(0.10667330, 12.64194608, -60.58204836, 110.36276771)) + dot(v2, vec2(-89.90310912, 27.34824973)));
+    }
+    vec3 classColour(float c) {      // ASPRS LAS classes
+      if (c < 1.5) return vec3(0.62);
+      if (c < 2.5) return vec3(0.70, 0.55, 0.33);
+      if (c < 5.5) return vec3(0.35, 0.72, 0.35);
+      if (c < 6.5) return vec3(0.93, 0.55, 0.22);
+      if (c < 7.5) return vec3(0.95, 0.20, 0.20);
+      if (c < 9.5) return vec3(0.25, 0.50, 0.95);
+      return vec3(0.85, 0.80, 0.95);
+    }
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+      gl_PointSize = uSize;
+      if (uMode == 0) vC = color;
+      else if (uMode == 1) vC = vec3(pow(clamp((intensity - uI.x) / max(uI.y - uI.x, 1.0), 0.0, 1.0), 0.75));
+      else if (uMode == 2) vC = turbo((wp.z - uZ.x) / max(uZ.y - uZ.x, 1e-3));
+      else vC = classColour(cls);
+    }`,
+  fragmentShader: /* glsl */ `
+    varying vec3 vC;
+    void main() {
+      vec2 c = gl_PointCoord - 0.5;
+      if (dot(c, c) > 0.25) discard;
+      gl_FragColor = vec4(vC, 1.0);       // colours are sRGB already: written as-is
+    }`,
+});
+
+function prepPoints(o) {
+  const g = o.geometry;
+  const bt = o.batchTable;
+  for (const [key, name] of [["Intensity", "intensity"], ["Classification", "cls"]]) {
+    let a = null;
+    try { a = bt ? bt.getPropertyArray(key) : null; } catch (e) { a = null; }
+    if (a && a.length === g.attributes.position.count) g.setAttribute(name, new THREE.BufferAttribute(Float32Array.from(a), 1));
+  }
+  if (o.material && o.material !== pointMat) o.material.dispose();
+  o.material = pointMat;
+}
+
+// ---------------------------------------------------------------- layers
+async function loadPointCloud(L) {
+  tiles = new TilesRenderer(L.url);
+  tiles.setCamera(camera);
+  tiles.setResolutionFromRenderer(camera, renderer);
+  tiles.errorTarget = 48 / +$("c-detail").value;
+  tiles.addEventListener("load-model", ({ scene: s }) => s.traverse((o) => { if (o.isPoints) prepPoints(o); }));
+  scene.add(tiles.group);
+  if (L.intensity_range) pointMat.uniforms.uI.value.set(L.intensity_range[0], L.intensity_range[1]);
+  $("m-pc").textContent = fmtCount(L.points) + " pts";
+}
+
+async function loadSplat(L) {
+  status.textContent = "loading Gaussian splat…";
+  const { SparkRenderer, SplatMesh } = await import("@sparkjsdev/spark");
+  scene.add(new SparkRenderer({ renderer }));
+  splat = new SplatMesh({ url: L.url });
+  splat.rotation.x = Math.PI / 2;           // SPZ is Right-Up-Back (y up) -> our z-up map frame
+  scene.add(splat);
+  await splat.initialized;
+}
+
+async function loadMesh(L) {
+  status.textContent = "loading mesh…";
+  const { GLTFLoader } = await import("three/addons/loaders/GLTFLoader.js");
+  const gltf = await new GLTFLoader().loadAsync(L.url);
+  mesh = gltf.scene;
+  const c = new THREE.Color();
+  mesh.traverse((o) => {
+    if (!o.isMesh) return;
+    const col = o.geometry.attributes.color;
+    if (col) {      // scan colours are sRGB bytes; glTF vertex colours are read as linear
+      const f = new Float32Array(col.count * 3);
+      for (let i = 0; i < col.count; i++) {
+        c.setRGB(col.getX(i), col.getY(i), col.getZ(i), THREE.SRGBColorSpace);
+        f[3 * i] = c.r; f[3 * i + 1] = c.g; f[3 * i + 2] = c.b;
+      }
+      o.geometry.setAttribute("color", new THREE.BufferAttribute(f, 3));
+    }
+    o.material = new THREE.MeshBasicMaterial({ vertexColors: !!col, color: col ? 0xffffff : 0xb8c0cc, side: THREE.DoubleSide });
+  });
+  scene.add(mesh);
+}
+
+function loadTrajectory(L) {
+  const g = new THREE.BufferGeometry().setFromPoints(L.points.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
+  traj = new THREE.Line(g, new THREE.LineBasicMaterial({ color: 0xffb84f, transparent: true, opacity: 0.85 }));
+  scene.add(traj);
+  $("m-traj").textContent = L.length_m.toFixed(0) + " m";
+}
+
+// ---------------------------------------------------------------- camera helpers
+function fit(top = false) {
+  const d = bboxSize;
+  controls.target.copy(bboxCentre);
+  if (top) camera.position.copy(bboxCentre).add(new THREE.Vector3(0, -0.001 * d, 1.25 * d));
+  else camera.position.copy(bboxCentre).add(new THREE.Vector3(-0.45 * d, -0.75 * d, 0.55 * d));
+  camera.near = Math.max(0.01, d / 5000);
+  camera.far = d * 20;
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+
+// ---------------------------------------------------------------- picking + measurement
+const raycaster = new THREE.Raycaster();
+function pick(ev) {
+  const r = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const dist = camera.position.distanceTo(controls.target);
+  const pxWorld = (2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / r.height;
+  raycaster.params.Points.threshold = Math.max(0.003, pxWorld * 4);
+  const objs = [];
+  if (tiles) objs.push(tiles.group);
+  if (mesh && mesh.visible) objs.push(mesh);
+  const hits = raycaster.intersectObjects(objs, true);
+  // nearest along the ray among points close to it (point hits are sorted by distance)
+  return hits.length ? hits[0].point.clone() : null;
+}
+
+const measures = new THREE.Group();
+scene.add(measures);
+const labels = [];
+let tool = null, pending = null;
+const markMat = new THREE.PointsMaterial({ color: 0xffb84f, size: 9, sizeAttenuation: false, depthTest: false });
+const lineMat = new THREE.LineBasicMaterial({ color: 0xffb84f, depthTest: false });
+
+function addMarker(p) {
+  const m = new THREE.Points(new THREE.BufferGeometry().setFromPoints([p]), markMat);
+  m.renderOrder = 10;
+  measures.add(m);
+}
+function addLine(pts) {
+  const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat);
+  l.renderOrder = 10;
+  measures.add(l);
+}
+function addLabel(p, text) {
+  const el = document.createElement("div");
+  el.className = "label";
+  el.textContent = text;
+  document.body.appendChild(el);
+  labels.push({ el, p: p.clone() });
+}
+function geoText(p) {
+  if (!S.georef) return "";
+  const R = S.georef.R, t = S.georef.t;
+  const e = R[0][0] * p.x + R[0][1] * p.y + R[0][2] * p.z + t[0];
+  const n = R[1][0] * p.x + R[1][1] * p.y + R[1][2] * p.z + t[1];
+  const h = R[2][0] * p.x + R[2][1] * p.y + R[2][2] * p.z + t[2];
+  return `<br>EPSG:${S.georef.epsg}  E ${e.toFixed(3)}  N ${n.toFixed(3)}  H ${h.toFixed(3)}`;
+}
+function readout(html) {
+  const r = $("readout");
+  r.innerHTML = html;
+  r.style.display = "block";
+}
+function setTool(t) {
+  tool = tool === t ? null : t;
+  pending = null;
+  for (const id of ["t-dist", "t-height", "t-point"]) $(id).classList.toggle("on", tool && id === "t-" + tool);
+  renderer.domElement.style.cursor = tool ? "crosshair" : "";
+}
+function onPick(p) {
+  if (tool === "point") {
+    addMarker(p);
+    addLabel(p, `z ${p.z.toFixed(3)}`);
+    readout(`<b>Point</b><br>x ${p.x.toFixed(3)}  y ${p.y.toFixed(3)}  z ${p.z.toFixed(3)} m${geoText(p)}`);
+    return;
+  }
+  if (!pending) { pending = p; addMarker(p); return; }
+  const a = pending, b = p;
+  pending = null;
+  addMarker(b);
+  const dz = b.z - a.z, dh = Math.hypot(b.x - a.x, b.y - a.y), d = a.distanceTo(b);
+  if (tool === "dist") {
+    addLine([a, b]);
+    addLabel(a.clone().add(b).multiplyScalar(0.5), `${d.toFixed(3)} m`);
+    readout(`<b>Distance</b> ${d.toFixed(3)} m<br>horizontal ${dh.toFixed(3)} m · vertical ${dz.toFixed(3)} m`);
+  } else {
+    const c = new THREE.Vector3(a.x, a.y, b.z);
+    addLine([a, c, b]);
+    addLabel(a.clone().add(c).multiplyScalar(0.5), `Δz ${dz.toFixed(3)} m`);
+    readout(`<b>Height difference</b> ${dz.toFixed(3)} m<br>horizontal offset ${dh.toFixed(3)} m`);
+  }
+}
+function clearMeasures() {
+  for (const c of [...measures.children]) { c.geometry.dispose(); measures.remove(c); }
+  for (const l of labels) l.el.remove();
+  labels.length = 0;
+  pending = null;
+  $("readout").style.display = "none";
+}
+
+let down = null;
+renderer.domElement.addEventListener("pointerdown", (e) => { down = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener("pointerup", (e) => {
+  if (!tool || !down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+  const p = pick(e);
+  if (p) onPick(p);
+  else status.textContent = "no surface under the cursor";
+});
+renderer.domElement.addEventListener("dblclick", (e) => {
+  const p = pick(e);
+  if (!p) return;
+  const off = camera.position.clone().sub(controls.target);
+  controls.target.copy(p);
+  camera.position.copy(p).add(off.multiplyScalar(0.6));
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { pending = null; setTool(null); }
+  if (e.key === "f") fit();
+  if (e.key === "t") fit(true);
+});
+
+// ---------------------------------------------------------------- UI wiring
+function fmtCount(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : String(n); }
+
+$("c-mode").addEventListener("change", (e) => { pointMat.uniforms.uMode.value = +e.target.value; });
+$("c-size").addEventListener("input", (e) => { pointMat.uniforms.uSize.value = +e.target.value * renderer.getPixelRatio(); });
+$("c-detail").addEventListener("input", (e) => { if (tiles) tiles.errorTarget = 48 / +e.target.value; });
+$("t-dist").onclick = () => setTool("dist");
+$("t-height").onclick = () => setTool("height");
+$("t-point").onclick = () => setTool("point");
+$("t-clear").onclick = clearMeasures;
+$("v-fit").onclick = () => fit();
+$("v-top").onclick = () => fit(true);
+$("toggle").onclick = () => $("side").classList.toggle("open");
+$("v-link").onclick = async () => {
+  // the current view + layers as a URL (works on any host the folder is published to)
+  const f = (v) => v.toArray().map((x) => x.toFixed(2)).join(",");
+  const q = new URLSearchParams();
+  q.set("cam", f(camera.position) + "," + f(controls.target));
+  for (const [k, id] of [["pc", "l-pc"], ["splat", "l-splat"], ["mesh", "l-mesh"], ["traj", "l-traj"]]) q.set(k, $(id).checked ? "1" : "0");
+  q.set("color", $("c-mode").value);
+  const url = location.origin + location.pathname + "?" + q.toString();
+  history.replaceState(null, "", url);
+  try { await navigator.clipboard.writeText(url); status.textContent = "link copied"; }
+  catch (e) { status.textContent = url; }
+};
+$("l-pc").onchange = (e) => { if (tiles) tiles.group.visible = e.target.checked; };
+$("l-traj").onchange = (e) => { if (traj) traj.visible = e.target.checked; };
+$("l-splat").onchange = async (e) => {
+  if (e.target.checked && !splat) {
+    try { await loadSplat(S.layers.splat); } catch (err) { status.textContent = "splat failed: " + err; return; }
+  }
+  if (splat) splat.visible = e.target.checked;
+};
+$("l-mesh").onchange = async (e) => {
+  if (e.target.checked && !mesh) {
+    try { await loadMesh(S.layers.mesh); } catch (err) { status.textContent = "mesh failed: " + err; return; }
+  }
+  if (mesh) mesh.visible = e.target.checked;
+};
+
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  if (tiles) tiles.setResolutionFromRenderer(camera, renderer);
+});
+
+// ---------------------------------------------------------------- start
+async function main() {
+  S = await (await fetch("data/scene.json")).json();
+  document.title = S.name + " · OpenLixel";
+  $("name").textContent = S.name;
+  const [lo, hi] = S.bbox;
+  bboxCentre.set((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
+  bboxSize = Math.max(hi[0] - lo[0], hi[1] - lo[1], 1);
+  // height ramp over the robust vertical range of the map
+  pointMat.uniforms.uZ.value.set(lo[2], Math.min(hi[2], lo[2] + Math.max(3, (hi[2] - lo[2]) * 0.8)));
+  const L = S.layers;
+  const bits = [fmtCount(S.points) + " points"];
+  if (L.trajectory) bits.push(L.trajectory.length_m.toFixed(0) + " m scan path");
+  bits.push(S.georef ? "EPSG:" + S.georef.epsg : "local coordinates");
+  $("sub").textContent = bits.join(" · ");
+  if (L.pointcloud) {
+    await loadPointCloud(L.pointcloud);
+    if (!L.pointcloud.has_rgb) { $("c-mode").value = "1"; pointMat.uniforms.uMode.value = 1; }
+  } else { $("row-pc").style.display = "none"; $("sec-pc").style.display = "none"; }
+  if (L.splat) $("m-splat").textContent = fmtCount(L.splat.gaussians);
+  else $("row-splat").style.display = "none";
+  if (L.mesh) $("m-mesh").textContent = fmtCount(L.mesh.triangles) + " tris";
+  else $("row-mesh").style.display = "none";
+  if (L.trajectory) loadTrajectory(L.trajectory); else $("row-traj").style.display = "none";
+  pointMat.uniforms.uSize.value = 2 * renderer.getPixelRatio();
+  const q = new URLSearchParams(location.search);      // ?splat=1&mesh=1&pc=0 for links
+  for (const [k, id] of [["splat", "l-splat"], ["mesh", "l-mesh"], ["pc", "l-pc"], ["traj", "l-traj"]]) {
+    if (q.has(k) && $(id).closest(".row").style.display !== "none") {
+      $(id).checked = q.get(k) !== "0";
+      $(id).dispatchEvent(new Event("change"));
+    }
+  }
+  fit(q.get("view") === "top");
+  if (q.has("color")) { $("c-mode").value = q.get("color"); pointMat.uniforms.uMode.value = +q.get("color"); }
+  const cam = (q.get("cam") || "").split(",").map(Number);
+  if (cam.length === 6 && cam.every(Number.isFinite)) {
+    camera.position.set(cam[0], cam[1], cam[2]);
+    controls.target.set(cam[3], cam[4], cam[5]);
+    controls.update();
+  }
+}
+
+let frames = 0, tLast = performance.now(), fps = 0;
+function countPoints() {
+  let n = 0;
+  if (tiles && tiles.group.visible) tiles.group.traverse((o) => { if (o.isPoints && o.visible) n += o.geometry.attributes.position.count; });
+  return n;
+}
+renderer.setAnimationLoop(() => {
+  controls.update();
+  camera.updateMatrixWorld();
+  if (tiles) tiles.update();
+  renderer.render(scene, camera);
+  for (const l of labels) {
+    const v = l.p.clone().project(camera);
+    const vis = v.z < 1 && Math.abs(v.x) < 1.2 && Math.abs(v.y) < 1.2;
+    l.el.style.display = vis ? "block" : "none";
+    if (vis) {
+      l.el.style.left = ((v.x + 1) / 2) * window.innerWidth + "px";
+      l.el.style.top = ((1 - v.y) / 2) * window.innerHeight + "px";
+    }
+  }
+  frames++;
+  const now = performance.now();
+  if (now - tLast > 500) {
+    fps = (frames * 1000) / (now - tLast);
+    frames = 0; tLast = now;
+    const loading = tiles ? tiles.stats.downloading + tiles.stats.parsing : 0;
+    status.textContent = `${fmtCount(countPoints())} points shown · ${fps.toFixed(0)} fps` +
+      (loading ? ` · loading ${loading} tiles` : "") + (tool ? ` · ${tool}: click ${pending ? "second" : "first"} point` : "");
+  }
+});
+
+// scripting / automated screenshots: window.openlixel.snapshot() -> PNG data URL
+window.openlixel = {
+  THREE, renderer, scene, camera, controls, fit,
+  get tiles() { return tiles; }, get splat() { return splat; },
+  snapshot() { renderer.render(scene, camera); return renderer.domElement.toDataURL("image/png"); },
+};
+
+main().catch((e) => { status.textContent = "failed to load: " + e; console.error(e); });

@@ -5,6 +5,9 @@
     python -m openlixel fuse WORKDIR1 WORKDIR2 ... -o FUSED_DIR
     python -m openlixel info SCAN.xbin
     python -m openlixel report WORKDIR
+    python -m openlixel publish WORKDIR        web viewer + 3D Tiles + SPZ + USD from WORKDIR/output
+    python -m openlixel serve DIR [--port 8000]  serve a published web folder
+    python -m openlixel spz SPLAT.ply [-o out.spz]
     python -m openlixel stages
 """
 import argparse
@@ -43,6 +46,20 @@ def main(argv=None):
     rp = sub.add_parser("report", help="(re)write WORKDIR/output/report.html")
     rp.add_argument("work")
 
+    pb = sub.add_parser("publish", help="(re)build the web viewer, 3D Tiles, SPZ and USD from WORKDIR/output")
+    pb.add_argument("work")
+    pb.add_argument("--config")
+    pb.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+
+    sv = sub.add_parser("serve", help="serve a published web folder over HTTP")
+    sv.add_argument("dir")
+    sv.add_argument("--port", type=int, default=8000)
+    sv.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to share on the network")
+
+    sz = sub.add_parser("spz", help="convert a 3DGS .ply to .spz")
+    sz.add_argument("ply")
+    sz.add_argument("-o", "--out")
+
     i = sub.add_parser("info", help="print what is inside a .xbin")
     i.add_argument("xbin")
 
@@ -71,7 +88,36 @@ def main(argv=None):
         write(Context(xbin, a.work, load_config()))
         return 0
 
+    if a.cmd == "serve":
+        import functools
+        import http.server
+        import mimetypes
+        mimetypes.add_type("text/javascript", ".js")
+        mimetypes.add_type("application/octet-stream", ".spz")
+        mimetypes.add_type("application/octet-stream", ".pnts")
+        d = os.path.join(a.dir, "web") if os.path.exists(os.path.join(a.dir, "web", "index.html")) else a.dir
+        h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=d)
+        srv = http.server.ThreadingHTTPServer((a.host, a.port), h)
+        print(f"serving {os.path.abspath(d)} at http://{a.host}:{a.port}/  (Ctrl-C to stop)")
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 0
+
+    if a.cmd == "spz":
+        from .splat_io import ply_to_spz
+        print(ply_to_spz(a.ply, a.out))
+        return 0
+
     cfg = load_config(a.config, a.set)
+
+    if a.cmd == "publish":
+        from .pipeline import _run_stage
+        meta = os.path.join(a.work, "01_ingest", "metadata.json")
+        xbin = json.load(open(meta)).get("xbin", "") if os.path.exists(meta) else ""
+        _run_stage(xbin, a.work, cfg, sorted(k for k, v in cfg["stages"].items() if v), "publish")
+        return 0
 
     if a.cmd == "fuse":
         from .stages.fusion import fuse

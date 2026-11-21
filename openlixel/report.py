@@ -125,12 +125,26 @@ def write(ctx, pipeline_report=None):
         sp = rep["splat"]
         add("Gaussian splat", f"{sp.get('gaussians', 0):,} Gaussians · held-out PSNR {sp.get('psnr', 0):.2f} dB · "
                               f"SSIM {sp.get('ssim', 0):.3f}")
+    if rep.get("publish"):
+        pb = rep["publish"]
+        bits = ["web viewer in output/web (openlixel serve)"]
+        if pb.get("tiles"):
+            bits.append(f"3D Tiles: {pb['tiles']['tiles']:,} tiles")
+        if pb.get("spz"):
+            bits.append(f"splat.spz {pb['spz']['bytes'] / 1e6:.0f} MB")
+        if pb.get("usd"):
+            bits.append(f"scene.usdc {pb['usd']['bytes'] / 1e6:.0f} MB")
+        add("Published", " · ".join(bits))
 
     # accuracy indicator that needs no reference: wall/floor plane thickness of the final map
     imgs = []
     try:
-        src, _ = ctx.latest_cloud("export")
-        cl = load_cloud(src, fields={"xyz", "rgb", "cls"})
+        try:
+            src, _ = ctx.latest_cloud("export")
+            cl = load_cloud(src, fields={"xyz", "rgb", "cls"})
+        except RuntimeError:                     # intermediates deleted: use the exported map
+            from .util import read_las
+            cl = read_las(summary["files"]["map"])
         import sys
         sys.path.insert(0, os.path.join(ctx.project_root, "tools"))
         from crispness import thickness

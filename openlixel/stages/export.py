@@ -34,19 +34,27 @@ def write_e57(path, d, name):
     return path
 
 
-def run(ctx):
+def final_cloud(ctx, fields=("xyz", "intensity", "time", "rgb", "cls")):
+    """The exported map in the map frame (before georeferencing) -> (cloud dict, source stage)."""
     cfg = ctx.cfg["export"]
     src, src_stage = ctx.latest_cloud(NAME)
-    cloud = load_cloud(src, fields={"xyz", "intensity", "time", "rgb", "cls"})
+    cloud = load_cloud(src, fields=set(fields) | {"cls"})
     if "cls" in cloud and cfg.get("drop_classes"):
         keep = ~np.isin(cloud["cls"], cfg["drop_classes"])
         cloud = {k: v[keep] for k, v in cloud.items()}
+    if cfg.get("voxel", 0) > 0:
+        from .filter import voxel_first
+        k = voxel_first(cloud["xyz"], cfg["voxel"], ctx.device)
+        cloud = {kk: v[k] for kk, v in cloud.items()}
+    return cloud, src_stage
+
+
+def run(ctx):
+    cfg = ctx.cfg["export"]
+    cloud, src_stage = final_cloud(ctx)
     out = output_dir(ctx)
     ext = "laz" if cfg["format"] == "laz" else "las"
     from .filter import voxel_first
-    if cfg.get("voxel", 0) > 0:
-        k = voxel_first(cloud["xyz"], cfg["voxel"], ctx.device)
-        cloud = {kk: v[k] for kk, v in cloud.items()}
     epsg = cfg.get("crs_epsg") or None
     from .georef import load_transform
     geo = load_transform(ctx)

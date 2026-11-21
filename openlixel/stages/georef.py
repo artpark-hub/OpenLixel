@@ -119,6 +119,7 @@ def run(ctx):
     out = {"ok": rms <= cfg["max_rms_m"], "epsg": epsg, "R": R.tolist(), "t": t.tolist(), "yaw_deg": yaw,
            "fixes_used": int(inl.sum()), "fixes_rejected": int((~inl).sum()), "rms_m": rms,
            "max_residual_m": float(res.max()), "lever_arm_m": lever.tolist(), "vertical": cfg["vertical"],
+           "undulation_m": float(np.nan_to_num(np.nanmedian(g["undulation"][good]))) if np.isfinite(g["undulation"][good]).any() else 0.0,
            "gnss_csv": path}
     write_json(os.path.join(d, "transform.json"), out)
     Tm = np.eye(4); Tm[:3, :3] = R; Tm[:3, 3] = t
@@ -138,3 +139,12 @@ def load_transform(ctx):
     if not j.get("ok"):
         return None
     return np.array(j["R"]), np.array(j["t"]), j["epsg"]
+
+
+def load_transform_full(ctx):
+    """-> the whole transform.json dict when a valid georeference exists, else None."""
+    p = os.path.join(ctx.stage_dir(NAME, create=False), "transform.json")
+    if load_transform(ctx) is None:
+        return None
+    import json
+    return json.load(open(p))

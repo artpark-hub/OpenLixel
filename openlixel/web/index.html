@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenLixel Viewer</title>
+<style>
+  :root {
+    --bg: #101317; --panel: rgba(22, 26, 32, 0.92); --line: #2c333d; --text: #e6e9ee;
+    --muted: #8d96a3; --accent: #4fb3ff; --accent2: #ffb84f; --ok: #6fd08c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  #view { position: fixed; inset: 0; }
+  #view canvas { display: block; }
+  .panel { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    backdrop-filter: blur(6px); }
+  #title { top: 12px; left: 12px; padding: 10px 14px; max-width: min(420px, calc(100vw - 24px)); }
+  #title h1 { font-size: 15px; margin: 0 0 2px; font-weight: 600; }
+  #title .sub { color: var(--muted); font-size: 12px; }
+  #side { top: 12px; right: 12px; width: 260px; max-height: calc(100vh - 24px); overflow: auto; padding: 4px 0; }
+  #side section { padding: 8px 14px; border-bottom: 1px solid var(--line); }
+  #side section:last-child { border-bottom: 0; }
+  #side h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 2px 0 8px; font-weight: 600; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
+  .row label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .row .meta { color: var(--muted); font-size: 11px; }
+  select, input[type=range] { width: 130px; }
+  select { background: #1b2027; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  button { background: #1d232b; color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+    padding: 6px 8px; cursor: pointer; font: inherit; }
+  button:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); color: #06121d; border-color: var(--accent); font-weight: 600; }
+  #status { bottom: 12px; left: 12px; padding: 6px 12px; color: var(--muted); font-size: 12px;
+    font-variant-numeric: tabular-nums; max-width: calc(100vw - 24px); }
+  #readout { bottom: 12px; right: 12px; padding: 8px 12px; min-width: 200px; font-variant-numeric: tabular-nums; display: none; }
+  #readout b { color: var(--accent2); }
+  .label { position: fixed; transform: translate(-50%, -130%); background: rgba(10, 12, 15, .85); color: #fff;
+    border: 1px solid var(--accent2); border-radius: 5px; padding: 2px 6px; font-size: 12px; pointer-events: none;
+    white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #help { color: var(--muted); font-size: 11px; line-height: 1.5; }
+  #toggle { display: none; }
+  @media (max-width: 640px) {
+    #side { width: auto; left: 12px; top: auto; bottom: 48px; max-height: 45vh; display: none; }
+    #side.open { display: block; }
+    #toggle { display: block; position: fixed; right: 12px; top: 12px; z-index: 2; }
+    #title { max-width: calc(100vw - 90px); }
+    #readout { bottom: 48px; }
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three/three.module.min.js",
+    "three/addons/": "./vendor/three/addons/",
+    "3d-tiles-renderer": "./vendor/3d-tiles-renderer/index.three.js",
+    "@sparkjsdev/spark": "./vendor/spark/spark.module.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="view"></div>
+<div id="title" class="panel"><h1 id="name">Loading…</h1><div class="sub" id="sub"></div></div>
+<button id="toggle" class="panel">Menu</button>
+<div id="side" class="panel">
+  <section id="sec-layers">
+    <h2>Layers</h2>
+    <div class="row" id="row-pc"><label><input type="checkbox" id="l-pc" checked> Point cloud</label><span class="meta" id="m-pc"></span></div>
+    <div class="row" id="row-splat"><label><input type="checkbox" id="l-splat"> Gaussian splat</label><span class="meta" id="m-splat"></span></div>
+    <div class="row" id="row-mesh"><label><input type="checkbox" id="l-mesh"> Mesh</label><span class="meta" id="m-mesh"></span></div>
+    <div class="row" id="row-traj"><label><input type="checkbox" id="l-traj" checked> Scan path</label><span class="meta" id="m-traj"></span></div>
+  </section>
+  <section id="sec-pc">
+    <h2>Point cloud</h2>
+    <div class="row"><span>Colour</span><select id="c-mode">
+      <option value="0">RGB</option><option value="1">Intensity</option><option value="2">Height</option><option value="3">Class</option></select></div>
+    <div class="row"><span>Point size</span><input type="range" id="c-size" min="1" max="8" step="0.5" value="2"></div>
+    <div class="row"><span>Detail</span><input type="range" id="c-detail" min="1" max="24" step="1" value="12"></div>
+  </section>
+  <section>
+    <h2>Measure</h2>
+    <div class="btns">
+      <button id="t-dist">Distance</button><button id="t-height">Height</button>
+      <button id="t-point">Point</button><button id="t-clear">Clear</button>
+    </div>
+  </section>
+  <section>
+    <h2>View</h2>
+    <div class="btns"><button id="v-fit">Fit</button><button id="v-top">Top</button>
+      <button id="v-link" style="grid-column: span 2">Copy link to this view</button></div>
+    <p id="help">Drag to orbit · right-drag to pan · scroll to zoom · double-click to orbit around a point · Esc cancels a measurement</p>
+  </section>
+</div>
+<div id="readout" class="panel"></div>
+<div id="status" class="panel">starting…</div>
+<script>
+  // surface start-up failures (old browser, no WebGL2, file:// access) instead of a silent page
+  const showErr = (m) => { const s = document.getElementById("status"); if (s) s.textContent = "error: " + m; };
+  window.addEventListener("error", (e) => showErr(e.message || "script failed to load"));
+  window.addEventListener("unhandledrejection", (e) => showErr(String(e.reason)));
+  if (location.protocol === "file:") showErr("open this folder through a web server (e.g. `openlixel serve`), not as a file");
+</script>
+<script type="module" src="./viewer.js" onerror="showErr('viewer.js failed to load')"></script>
+</body>
+</html>
