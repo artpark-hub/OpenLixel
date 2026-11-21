@@ -1,0 +1,87 @@
+"""openlixel - open-source Linux/GPU processing of XGRIDS Lixel .xbin scans into LAS maps.
+
+    python -m openlixel run SCAN.xbin -o WORKDIR [--config cfg.yaml] [--set a.b=v ...]
+                            [--only s1,s2] [--force s1|all] [--until stage] [--extras]
+    python -m openlixel fuse WORKDIR1 WORKDIR2 ... -o FUSED_DIR
+    python -m openlixel info SCAN.xbin
+    python -m openlixel stages
+"""
+import argparse
+import os
+import sys
+
+from .config import STAGES, load_config
+from .pipeline import Context, run_pipeline
+from .util import log
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="openlixel", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="process one .xbin")
+    r.add_argument("xbin")
+    r.add_argument("-o", "--out", required=True, help="work/output directory")
+    r.add_argument("--config")
+    r.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    r.add_argument("--only", help="comma-separated stages to run (ignores enable flags)")
+    r.add_argument("--force", default="", help="comma-separated stages to re-run, or 'all'")
+    r.add_argument("--until", help="stop after this stage")
+    r.add_argument("--extras", action="store_true", help="also run sfm, mesh, pano (upsample: --only upsample)")
+    r.add_argument("--device", choices=["auto", "cuda", "cpu"])
+
+    f = sub.add_parser("fuse", help="merge several processed scans (MAPFUSION)")
+    f.add_argument("works", nargs="+")
+    f.add_argument("-o", "--out", required=True)
+    f.add_argument("--config")
+    f.add_argument("--set", action="append", default=[])
+
+    i = sub.add_parser("info", help="print what is inside a .xbin")
+    i.add_argument("xbin")
+
+    sub.add_parser("stages", help="list pipeline stages")
+
+    a = ap.parse_args(argv)
+
+    if a.cmd == "stages":
+        for k, s in enumerate(STAGES, 1):
+            print(f"{k:2d} {s}")
+        return 0
+
+    if a.cmd == "info":
+        from .xbin import XBin
+        xb = XBin(a.xbin)
+        print("device:", xb.device)
+        for name, n in sorted(xb.topic_counts().items()):
+            if n:
+                print(f"  {name:28s} {n:8d} messages")
+        return 0
+
+    cfg = load_config(a.config, a.set)
+
+    if a.cmd == "fuse":
+        from .stages.fusion import fuse
+        fuse(a.works, a.out, cfg)
+        return 0
+
+    if a.extras:
+        for s in ("sfm", "mesh", "pano"):
+            cfg["stages"][s] = True
+    if a.device:
+        cfg["device"] = a.device
+    if not os.path.exists(a.xbin):
+        sys.exit(f"no such file: {a.xbin}")
+    ctx = Context(a.xbin, a.out, cfg)
+    # '+' is accepted as separator too (qsub -v splits values on commas)
+    only = [s.strip() for s in a.only.replace("+", ",").split(",") if s.strip()] if a.only else None
+    force = [s.strip() for s in a.force.replace("+", ",").split(",") if s.strip()]
+    for s in (only or []) + [x for x in force if x != "all"]:
+        if s not in STAGES:
+            sys.exit(f"unknown stage '{s}'. Stages: {', '.join(STAGES)}")
+    run_pipeline(ctx, only=only, force=force, until=a.until)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

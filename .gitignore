@@ -1,0 +1,16 @@
+# environments, containers, weights, data and outputs (rebuilt by setup/install.sh)
+env/
+conda/
+containers/
+models/
+runs/
+logs/
+dev/
+.cache/
+.tmp/
+setup/site.env
+__pycache__/
+*.pyc
+*.las
+*.laz
+*.xbin

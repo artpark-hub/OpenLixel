@@ -1,0 +1,9 @@
+# Restrict TLS key exchange to classic groups. OpenSSL 3.5 adds post-quantum hybrid groups
+# by default; the larger ClientHello is dropped on this network, making handshakes time out.
+openssl_conf = openssl_init
+[openssl_init]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = system_default_sect
+[system_default_sect]
+Groups = X25519:P-256:P-384
