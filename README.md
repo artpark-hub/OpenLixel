@@ -23,7 +23,7 @@ No vendor software, no Windows.
 
 |  | |
 |---|---|
-| 🎯 **Close to Lixel Studio** | Measured against Lixel Studio's own output: floor noise **4.6 mm (Studio 4.6 mm)**, trajectory within 7 mm of Studio's over 233 m, 99.3 % of Studio's points covered ([full comparison](#vs-lixel-studio)) |
+| 🎯 **Close to Lixel Studio** | Measured against Lixel Studio's own output: floor noise **4.35 mm (Studio 4.57 mm)**, trajectory within 5.3 mm of Studio's over 233 m, CAD-model fit 6.3 vs 5.8 mm ([full comparison](#vs-lixel-studio)) |
 | 🔪 **Clean surfaces** | Best-measurement selection + edge-preserving denoising: walls 3× thinner than the raw scan, without distorting real shapes (checked against a CAD model) |
 | 🎨 **Colour** | Multi-view blending with exposure balancing; colour error within ~3 % of Lixel Studio against real photos |
 | ✨ **Gaussian splats** | Optional `--splat`: lidar-initialised 3D Gaussian Splatting (gsplat) in ~6 min, standard `.ply` for any splat viewer |
@@ -84,7 +84,7 @@ flowchart LR
 |---|-------|--------------|--------|
 | 1 | `ingest` | `.xbin` → lidar, calibrated IMU, camera frames, calibration | clean-room XBAG parser (numba) |
 | 2 | `images` | lens/body masks; people & vehicle masks; optional face/plate blur | image statistics + calibrated FOV; **YOLO11x-seg** |
-| 3 | `slam` | LiDAR-inertial odometry, sub-mapping, loop closure, global optimisation | **GLIM** (VGICP-GPU + iSAM2) |
+| 3 | `slam` | LiDAR-inertial odometry, loop closure, global optimisation, then joint lidar bundle adjustment | **GLIM** (VGICP-GPU + iSAM2) + GPU plane adjustment (`lidar_ba.py`) |
 | 4 | `mapbuild` | every point placed at the pose of its own timestamp | per-point slerp de-skew |
 | 5 | `dynamic` | removes moving objects | **DUFOMap** ray casting |
 | 6 | `filter` | noise removal + ground classification | GPU density & kNN outlier tests, progressive morphological filter |
@@ -112,16 +112,17 @@ and comparing with the photos (`tools/render_compare.py`).
 
 | Measure | OpenLixel | Lixel Studio | K1 on-board |
 |---|---|---|---|
-| Trajectory difference from Studio (RMSE) | 6.8 mm | — | 4.6 mm |
-| Map agreement with Studio (median NN) | **7.1 mm** | — | 8.4 mm |
+| Trajectory difference from Studio (RMSE) | 5.3 mm | — | 4.6 mm |
+| Map agreement with Studio (median NN) | **6.8 mm** | — | 8.4 mm |
 | Coverage of Studio's points (< 5 cm) | 99.3 % | — | 99.7 % |
-| Floor noise (std per 1 m tile) | **4.6 mm** | 4.6 mm | 11.9 mm |
-| Wall thickness (median / weighted) | 3.4 / 6.7 mm | **0.9 / 4.6 mm** | 10.2 / 11.7 mm |
-| Fit to a CAD model of a lab robot (median) | 6.7 mm | **5.8 mm** | 7.4 mm |
-| Colour error vs photos (0–255) | 23.6 | **22.8** | – |
+| Floor noise (std per 1 m tile) | **4.35 mm** | 4.57 mm | 11.9 mm |
+| Wall thickness (median / weighted) | 3.0 / 6.5 mm | **0.9 / 4.7 mm** | 10.2 / 11.7 mm |
+| Fit to a CAD model of a lab robot (median / < 1 cm) | 6.3 mm / 62.4 % | **5.8 mm / 63.0 %** | 7.4 mm / 57.7 % |
+| Colour error vs photos (0–255) | 23.5 | **22.6** | – |
 
-Floor noise ties Studio and our map agrees with Studio's better than the scanner's own map
-does; Studio still produces thinner walls, a slightly better CAD fit and ~3 % better colour.
+Our floor is flatter than Studio's, our map agrees with Studio's better than the scanner's
+own map does, the trajectory is as close to Studio's as the on-board one, and the CAD fit is
+within 0.5 mm; Studio still produces thinner walls and ~4 % better colour.
 Two lessons from closing the gap: smoothing harder makes walls thinner but *distorts* real
 shapes (the CAD fit gets worse), whereas **keeping only the closest-range measurement of
 each surface** improves every measure at once.
@@ -241,13 +242,14 @@ export. The critical path is now ingest → SLAM → map chain → colour → ex
 
 ## Limitations and roadmap
 
-* **Trajectory:** on the 233 m scan Lixel Studio's trajectory is measurably better than ours
-  (mapping the same raw points, walls come out 11.9 mm thick with Studio's poses vs 13.5 mm
-  with ours). A simple per-frame map-to-scan refinement made it worse (the MID-360's range
-  noise exceeds the misalignment it corrects); closing this needs a joint lidar bundle
-  adjustment (BALM / HBA-style).
-* **Surface thickness / fine shape:** Studio still has thinner walls (4.6 vs 6.7 mm) and a
-  slightly better CAD fit; most of that comes from its post-processing.
+* **Trajectory:** a joint lidar bundle adjustment (plane adjustment over all frames, on the
+  GPU) brought our trajectory to 5.3 mm from Studio's (GLIM alone: 6.8 mm; on-board: 4.6 mm).
+  Mapping the same raw points, walls are still slightly thicker with our poses (13.2 mm) than
+  with Studio's (11.9 mm); stronger BA settings did not change this, so the rest is likely
+  intra-sweep motion or lidar intrinsic calibration.
+* **Surface thickness:** Studio still has thinner walls (4.7 vs 6.5 mm weighted). Edge-aware
+  smoothing (`--set denoise.preset=sharp`) gets to 5.4 mm and a 3.9 mm floor, at a small cost
+  in shape fidelity, so it is optional.
 * **Georeferencing** is verified only on synthetic RTK fixes; none of the test scans had GNSS.
 * **Ground classification** depends on the lidar seeing the floor (weak in small rooms).
 * **Not implemented:** a GUI, control points, measurement tools and Lixel's LCC splat format

@@ -10,7 +10,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 
 import numpy as np
 
@@ -211,12 +210,21 @@ def run(ctx):
     write_bag(scan, os.path.join(sdir, "bag"), min_range=0.3, max_range=cfg["max_range"] + 20)
     dump = run_glim(ctx, sdir, cfg)
     traj = Trajectory.load_tum(os.path.join(dump, "traj_imu.txt"))
+    ba_stats = None
+    if cfg.get("ba", True):
+        # joint lidar bundle adjustment on top of GLIM (plane adjustment over all frames)
+        from ..lidar_ba import bundle_adjust
+        traj.save_tum(os.path.join(sdir, "trajectory_glim.tum"))
+        traj, ba_stats = bundle_adjust(scan, traj, ctx.device, **cfg.get("ba_params", {}))
     traj.save_tum(out_traj)
     shutil.copy(os.path.join(dump, "odom_imu.txt"), os.path.join(sdir, "odometry.tum"))
-    rep = {"frames": len(traj), "submaps": len(glob.glob(os.path.join(dump, "0*")))}
+    rep = {"frames": len(traj), "submaps": len(glob.glob(os.path.join(dump, "0*"))), "bundle_adjustment": ba_stats}
     if onboard:
         rep["vs_onboard"] = compare_trajectories(traj, Trajectory.load_csv(onboard))
         rep["odometry_vs_onboard"] = compare_trajectories(Trajectory.load_tum(os.path.join(sdir, "odometry.tum")),
+                                                          Trajectory.load_csv(onboard))
+        if ba_stats is not None:
+            rep["glim_vs_onboard"] = compare_trajectories(Trajectory.load_tum(os.path.join(sdir, "trajectory_glim.tum")),
                                                           Trajectory.load_csv(onboard))
         log(f"trajectory vs on-board: ATE rmse {rep['vs_onboard']['ate_rmse_m']:.3f} m "
             f"over {rep['vs_onboard']['trajectory_length_m']:.0f} m")

@@ -56,6 +56,8 @@ DEFAULTS = {
         "imu_acc_noise": 0.05,
         "imu_gyro_noise": 0.02,
         "keep_bag": False,
+        "ba": True,                 # joint lidar bundle adjustment after GLIM (openlixel/lidar_ba.py)
+        "ba_params": {},
     },
     "mapbuild": {"min_range": 0.5, "max_range": 120.0, "every": 1, "voxel": 0.0,
                  "trajectory": "slam"},   # slam | onboard
@@ -68,8 +70,9 @@ DEFAULTS = {
         "ground_tol": 0.10,
         "drop_noise": True,
     },
-    # 15 cm planar patches: walls ~3x thinner, edges/corners move ~1 mm. preset "strong" = 25 cm
-    # patches (walls ~5 mm, but furniture/clutter starts to move a few mm). preset "off" disables.
+    # 15 cm planar patches: walls ~3x thinner, edges/corners move ~1 mm. preset "sharp" = edge-aware
+    # (bilateral) smoothing: thinner walls / flatter floors, slightly less shape-faithful; "strong" = 25 cm
+    # patches (rounds small shapes); "off" = selection only.
     "denoise": {"select": True, "select_voxel": 0.10, "select_ratio": 1.25, "select_slack": 0.5,
                 "preset": "normal", "k": 64, "cell": 0.15, "support_voxel": 0.02, "sigma": 0.08,
                 "sv_full": 0.04, "sv_none": 0.10, "max_move": 0.03, "iters": 2},

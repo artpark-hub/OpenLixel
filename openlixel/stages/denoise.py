@@ -68,6 +68,63 @@ def denoise(xyz, device, k=64, cell=0.15, support_voxel=0.02, sigma=0.08, sv_ful
     return X.cpu().numpy().astype(np.float64) + c, disp, moved_frac
 
 
+def denoise_bilateral(xyz, device, k=96, cell=0.25, support_voxel=0.02, sigma=0.12, sigma_n=0.15,
+                      sigma_p=0.03, sv_full=0.04, sv_none=0.10, max_move=0.03, iters=2, batch=200_000,
+                      min_neighbors=12):
+    """Edge-aware variant: a point's plane is fitted only from neighbours on the same surface -
+    weights fall off with distance, with normal disagreement (1 - |n_i . n_j|, scale sigma_n) and with
+    distance from the point's tangent plane (sigma_p) - so large patches do not round corners."""
+    import torch
+    from .filter import voxel_first
+
+    def fit(P, w):
+        ws = w.sum(1, keepdim=True).clamp_min(1e-12)
+        mu = (P * w.unsqueeze(2)).sum(1) / ws
+        D = (P - mu.unsqueeze(1)) * w.unsqueeze(2).sqrt()
+        C = D.transpose(1, 2) @ D / ws.unsqueeze(2)
+        ev, n = sym3_eig(C.double())
+        return mu, n.float(), (ev[:, 0] / ev.sum(1).clamp_min(1e-12)).float()
+
+    c = xyz.mean(0)
+    X = torch.as_tensor(xyz - c, dtype=torch.float32, device=device)
+    X0 = X.clone()
+    moved_frac = []
+    for it in range(iters):
+        S = X[torch.as_tensor(voxel_first(X, support_voxel, device), device=device)]
+        g = GridIndex(S, cell, cap=64)
+        nS = torch.zeros_like(S)                                   # support normals (plain fit, smaller patch)
+        gs = GridIndex(S, 0.10, cap=48)
+        for s0 in range(0, len(S), batch):
+            q = torch.arange(s0, min(s0 + batch, len(S)), device=device)
+            d, idx = gs.knn(q, k=32, exclude_self=False)
+            w = torch.exp(-(d / 0.06) ** 2) * (idx >= 0)
+            _, nS[q], _ = fit(S[idx.clamp_min(0)], w)
+        Xn = X.clone()
+        nmoved = 0
+        for s0 in range(0, len(X), batch):
+            q = torch.arange(s0, min(s0 + batch, len(X)), device=device)
+            d, idx = g.knn(Q=X[q], k=k, exclude_self=False)
+            ok = idx >= 0
+            P = S[idx.clamp_min(0)]
+            w0 = torch.exp(-(d / sigma) ** 2) * ok
+            _, n0, _ = fit(P, w0)                                  # this point's own normal estimate
+            agree = 1 - (nS[idx.clamp_min(0)] * n0.unsqueeze(1)).sum(2).abs()
+            off = ((P - X[q].unsqueeze(1)) * n0.unsqueeze(1)).sum(2)
+            w = w0 * torch.exp(-(agree / sigma_n) ** 2) * torch.exp(-(off / sigma_p) ** 2)
+            mu, n, sv = fit(P, w)
+            strength = ((sv_none - sv) / (sv_none - sv_full)).clamp(0, 1)
+            strength = torch.where((w > 0.05).sum(1) >= min_neighbors, strength, torch.zeros_like(strength))
+            step = (((X[q] - mu) * n).sum(1) * strength).unsqueeze(1) * n
+            Xn[q] = X[q] - step
+            nmoved += int((strength > 0).sum())
+        tot = Xn - X0
+        X = X0 + tot * (max_move / tot.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp(max=1.0)
+        moved_frac.append(nmoved / len(X))
+        log(f"  bilateral denoise iter {it + 1}: {moved_frac[-1] * 100:.1f}% of points smoothed")
+    disp = (X - X0).norm(dim=1).cpu().numpy()
+    return X.cpu().numpy().astype(np.float64) + c, disp, moved_frac
+
+
 PRESETS = {"strong": {"k": 96, "cell": 0.25, "support_voxel": 0.03, "sigma": 0.12}}
 
 
@@ -102,10 +159,14 @@ def run(ctx):
                                                     "points": int(len(cloud["xyz"]))})
         log("denoise smoothing off")
         return
-    xyz, disp, mf = denoise(cloud["xyz"], ctx.device, k=cfg["k"], cell=cfg["cell"],
-                            support_voxel=cfg.get("support_voxel", 0.01), sigma=cfg["sigma"],
-                            sv_full=cfg["sv_full"], sv_none=cfg["sv_none"], max_move=cfg["max_move"],
-                            iters=cfg["iters"])
+    if cfg.get("preset") == "sharp":
+        # edge-aware variant: thinner walls and flatter floors, slightly less shape-faithful
+        xyz, disp, mf = denoise_bilateral(cloud["xyz"], ctx.device)
+    else:
+        xyz, disp, mf = denoise(cloud["xyz"], ctx.device, k=cfg["k"], cell=cfg["cell"],
+                                support_voxel=cfg.get("support_voxel", 0.01), sigma=cfg["sigma"],
+                                sv_full=cfg["sv_full"], sv_none=cfg["sv_none"], max_move=cfg["max_move"],
+                                iters=cfg["iters"])
     cloud["xyz"] = xyz
     save_cloud(cloud, os.path.join(d, "cloud"))
     rep = {"input": src_stage, "preset": cfg.get("preset"), "points_in": n_in, "points": int(len(xyz)),
