@@ -15,6 +15,25 @@ def output_dir(ctx):
     return d
 
 
+def write_e57(path, d, name):
+    """ASTM E57 point cloud (xyz, intensity 0-1, RGB) via libE57Format (pye57)."""
+    import pye57
+    xyz = np.asarray(d["xyz"], np.float64)
+    data = {"cartesianX": xyz[:, 0], "cartesianY": xyz[:, 1], "cartesianZ": xyz[:, 2]}
+    if "intensity" in d:
+        it = np.asarray(d["intensity"], np.float64)
+        data["intensity"] = it / max(1.0, float(it.max()))
+    if "rgb" in d:
+        rgb = np.asarray(d["rgb"], np.uint8)
+        data["colorRed"], data["colorGreen"], data["colorBlue"] = rgb[:, 0], rgb[:, 1], rgb[:, 2]
+    if os.path.exists(path):
+        os.remove(path)
+    e = pye57.E57(path, mode="w")
+    e.write_scan_raw(data, name=name)
+    e.close()
+    return path
+
+
 def run(ctx):
     cfg = ctx.cfg["export"]
     src, src_stage = ctx.latest_cloud(NAME)
@@ -45,6 +64,9 @@ def run(ctx):
         p = write_las(os.path.join(out, f"{cfg['name']}_{tag}.{ext}"), thin, crs_epsg=epsg)
         log(f"wrote {p}: {len(thin['xyz']):,} points")
         files["map_thin"] = p
+    if cfg.get("e57"):
+        files["e57"] = write_e57(os.path.join(out, f"{cfg['name']}.e57"), cloud, cfg["name"])
+        log(f"wrote {files['e57']} ({os.path.getsize(files['e57']) / 1e9:.2f} GB)")
     traj = os.path.join(ctx.stage_dir("slam", create=False), "trajectory.tum")
     gtraj = os.path.join(ctx.stage_dir("georef", create=False), "trajectory_georef.tum")
     if os.path.exists(traj):

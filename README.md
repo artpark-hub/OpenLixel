@@ -132,11 +132,18 @@ each surface** improves every measure at once.
 
 `--splat` trains a 3D Gaussian Splatting model with [gsplat](https://github.com/nerfstudio-project/gsplat)
 from the fisheye frames (rectified to perspective views on the GPU, people masked), starting
-from the coloured lidar map. On `bsse_lab`: **23.2 dB PSNR / 0.80 SSIM on held-out photos**,
-1.4 M Gaussians, 6 min on one H200, written as a standard 3DGS `.ply`. Standard 3DGS
-densification beat gsplat's MCMC strategy here: MCMC relocation pulled Gaussians off the
-lidar surfaces and quality fell during training. Known limits: floor texture near the camera
-is soft (the lidar barely sees the floor there) and distant regions are blurrier.
+from the coloured lidar map, and writes a standard 3DGS `.ply` (SuperSplat and other viewers).
+
+| Scan | Held-out PSNR / SSIM | Gaussians | Training (one H200) |
+|---|---|---|---|
+| lab, 233 m (`bsse_lab`) | 23.2 dB / 0.80 | 1.4 M | 6 min |
+| lab, all frames, 50k iterations (`--set splat.every=1 --set splat.iters=50000`) | 23.6 dB / 0.81 | 1.2 M | 9.5 min |
+| industrial hall, 395 m | 23.9 dB / 0.78 | 1.2 M | 5.7 min |
+
+Standard 3DGS densification beat gsplat's MCMC strategy here: MCMC relocation pulled
+Gaussians off the lidar surfaces and quality fell during training. Known limits: floor
+texture near the camera is soft (the lidar barely sees the floor there) and distant regions
+are blurrier. A Lixel Studio LCC export of the same scan would allow a direct comparison.
 
 ### Trajectory accuracy vs Lixel Studio
 
@@ -232,6 +239,20 @@ export. The critical path is now ingest → SLAM → map chain → colour → ex
 
 <sub>*with multi-view blending before caching. `--set parallel=1` restores one-stage-at-a-time execution (useful on small GPUs); everything also runs with `--device cpu`.</sub>
 
+## Limitations and roadmap
+
+* **Trajectory:** on the 233 m scan Lixel Studio's trajectory is measurably better than ours
+  (mapping the same raw points, walls come out 11.9 mm thick with Studio's poses vs 13.5 mm
+  with ours). A simple per-frame map-to-scan refinement made it worse (the MID-360's range
+  noise exceeds the misalignment it corrects); closing this needs a joint lidar bundle
+  adjustment (BALM / HBA-style).
+* **Surface thickness / fine shape:** Studio still has thinner walls (4.6 vs 6.7 mm) and a
+  slightly better CAD fit; most of that comes from its post-processing.
+* **Georeferencing** is verified only on synthetic RTK fixes; none of the test scans had GNSS.
+* **Ground classification** depends on the lidar seeing the floor (weak in small rooms).
+* **Not implemented:** a GUI, control points, measurement tools and Lixel's LCC splat format
+  (we write standard 3DGS `.ply`). CloudCompare and SuperSplat open our outputs directly.
+
 ## Usage
 
 ```bash
@@ -242,16 +263,20 @@ env/bin/python -m openlixel run scan.xbin -o work --set images.anonymize=true   
 env/bin/python -m openlixel run scan.xbin -o work --set slam.engine=onboard     # use the K1's own trajectory
 env/bin/python -m openlixel run scan.xbin -o work --device cpu                  # no GPU
 env/bin/python -m openlixel fuse work_a work_b -o fused                         # merge overlapping scans
+env/bin/python -m openlixel run scan.xbin -o work --set export.e57=true        # also write map.e57
 env/bin/python -m openlixel info scan.xbin                                      # what is inside a scan
+env/bin/python -m openlixel report work                                         # (re)write work/output/report.html
 ```
 
 All settings and defaults live in [`openlixel/config.py`](openlixel/config.py); override with
 `--config my.yaml` (deep-merged) or `--set section.key=value`. `qsub -v` splits values on
 commas, so separate stage lists with `+` inside `ARGS`.
 
-**Outputs** (`WORKDIR/output/`): `map.las` (full density, LAS 1.4 point format 7 with RGB,
-intensity, GPS time and classification), `map_1cm.las`, `trajectory.txt` (TUM format, IMU
-frame), `summary.json`, and with `--extras` `mesh.ply` and `panoramas/`.
+**Outputs** (`WORKDIR/output/`): `map.las` (LAS 1.4 point format 7 with RGB, intensity, GPS
+time and classification), `map_1cm.las`, optional `map.e57`, `trajectory.txt` (TUM format, IMU
+frame), `summary.json`, **`report.html`** (a self-contained processing report: scan and device,
+per-stage results, accuracy indicators, timings, trajectory and preview images), and with
+`--extras` / `--splat` also `mesh.ply`, `panoramas/` and `splat.ply`.
 LAS classes: 1 unclassified, 2 ground (noise is dropped by default).
 
 **Georeferencing**: if the scan folder has the K1's `project_data/gnss.csv`, RTK-fixed records
@@ -319,3 +344,10 @@ et al., BSD-3), [COLMAP](https://github.com/colmap/colmap) (J. Schönberger, BSD
 
 *Lixel, Lixel Kity K1 and Lixel Studio are products of XGRIDS. OpenLixel is an independent
 project and is not affiliated with or endorsed by XGRIDS.*
+
+## License
+
+OpenLixel is released under the [Apache License 2.0](LICENSE). It calls third-party tools
+under their own licences (listed under Credits); the optional people/vehicle segmentation
+uses Ultralytics YOLO, which is AGPL-3.0 — disable it with `--set images.segment=false` if
+that matters for your use.

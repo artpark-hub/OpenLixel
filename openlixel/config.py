@@ -81,7 +81,8 @@ DEFAULTS = {
     "upsample": {"voxel": 0.02, "radius": 0.06, "min_planarity": 0.6, "max_new_ratio": 1.0},
     "georef": {"status": [4], "min_fixes": 10, "max_sigma": 0.10, "min_span_m": 5.0, "max_rms_m": 0.20,
                "vertical": "msl", "crs_epsg": 0, "gnss_csv": ""},   # status 4 = RTK fixed (GGA quality)
-    "export": {"format": "las", "voxel": 0.0, "also_voxel": 0.01, "drop_classes": [7],
+    "export": {"e57": False,                     # also write map.e57 (ASTM E57, via libE57Format)
+               "format": "las", "voxel": 0.0, "also_voxel": 0.01, "drop_classes": [7],
                "crs_epsg": 0, "name": "map"},
     "mesh": {"voxel": 0.05, "sdf_trunc": 0.15, "every": 2, "min_weight": 3.0, "color": True},
     "splat": {"every": 2, "width": 1200, "fov_deg": 100.0, "view_yaws_deg": [-40.0, 40.0], "max_theta_deg": 85.0,

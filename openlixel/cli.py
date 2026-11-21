@@ -4,9 +4,11 @@
                             [--only s1,s2] [--force s1|all] [--until stage] [--extras]
     python -m openlixel fuse WORKDIR1 WORKDIR2 ... -o FUSED_DIR
     python -m openlixel info SCAN.xbin
+    python -m openlixel report WORKDIR
     python -m openlixel stages
 """
 import argparse
+import json
 import os
 import sys
 
@@ -38,6 +40,9 @@ def main(argv=None):
     f.add_argument("--config")
     f.add_argument("--set", action="append", default=[])
 
+    rp = sub.add_parser("report", help="(re)write WORKDIR/output/report.html")
+    rp.add_argument("work")
+
     i = sub.add_parser("info", help="print what is inside a .xbin")
     i.add_argument("xbin")
 
@@ -57,6 +62,13 @@ def main(argv=None):
         for name, n in sorted(xb.topic_counts().items()):
             if n:
                 print(f"  {name:28s} {n:8d} messages")
+        return 0
+
+    if a.cmd == "report":
+        from .report import write
+        meta = os.path.join(a.work, "01_ingest", "metadata.json")
+        xbin = json.load(open(meta)).get("xbin", "") if os.path.exists(meta) else ""
+        write(Context(xbin, a.work, load_config()))
         return 0
 
     cfg = load_config(a.config, a.set)

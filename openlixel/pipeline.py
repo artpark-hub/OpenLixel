@@ -201,6 +201,12 @@ def run_pipeline(ctx, only=None, force=(), until=None):
     write_json(os.path.join(ctx.work, "report.json"), report)
     log(f"pipeline finished in {time.time() - t_all:.1f}s")
     bad = [k for k, v in report.items() if v == "failed"]
+    if not bad and ctx.has("export"):
+        try:
+            from .report import write as write_report
+            write_report(ctx, report)
+        except Exception as e:                       # a report problem must not fail a finished run
+            log(f"report not written: {e.__class__.__name__}: {e}")
     if bad:
         raise RuntimeError(f"stages failed: {', '.join(bad)}")
     return report
