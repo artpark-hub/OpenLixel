@@ -27,7 +27,7 @@ No vendor software, no Windows.
 | 🔪 **Sharper surfaces** | Edge-preserving denoising makes walls **~2× thinner** (9.2 → 4.9 mm) while corners move ~1 mm |
 | 🎨 **Better colour** | Against held-out photos, OpenLixel's colour error is **lower than the K1's own coloured map** (20.9 vs 21.8) |
 | 🚶 **Moving objects removed** | People, the operator and vehicles are detected in 3D (DUFOMap) and in images (YOLO11) and kept out of the map |
-| ⚡ **Fast** | A 9-minute scan processes in about **8 min on one GPU**; everything also runs on CPU |
+| ⚡ **Fast** | A 9-minute, 106 M-point scan, every stage included, in **6.8 min on one GPU** (stages run in parallel); everything also runs on CPU |
 | 🌍 **Georeferenced** | RTK fixes put the map in UTM/EPSG coordinates (0.7 cm worst error on a synthetic test) |
 | 🔓 **Fully open** | Clean-room `.xbin` reader plus GLIM, DUFOMap, COLMAP and YOLO; nothing from the vendor's software is used |
 
@@ -168,16 +168,26 @@ they never paint the map.
 
 ### Performance
 
-One NVIDIA H200, times in minutes:
+Hall scan (9.1 min walk, 106 M lidar points), **every stage including the extras**, one NVIDIA H200, 32 CPU cores:
 
-| Scan | Duration | Lidar points | Core pipeline | With `--extras` |
-|---|---|---|---|---|
-| lab, short | 1.6 min | 19 M | 2.5 | 4.6 |
-| room | 4.5 min | 50 M | 4.9 | 10 |
-| lab, loop | 7.9 min | 92 M | 6.8 | 13 |
-| hall | 9.1 min | 106 M | 8.0 | ~17 |
+| | wall clock |
+|---|---|
+| sequential (first version) | 20.6 min |
+| **OpenLixel now** | **6.8 min** |
 
-<sub>Core = ingest → export. Most of the extra time is COLMAP camera refinement, which changes camera poses by only ~1 mm on these scans, so it is optional.</sub>
+Independent stages run at the same time: image segmentation alongside SLAM, COLMAP alongside
+the map → dynamic → filter → denoise chain, panoramas as soon as SLAM finishes, mesh alongside
+export. The critical path is now ingest → SLAM → map chain → colour → export.
+
+| Stage | sequential | now | what changed |
+|---|---|---|---|
+| sfm | 531 s | 85 s *(in parallel)* | 4096 SIFT features, 6 neighbours, capped RANSAC |
+| pano | 139 s | 22 s *(in parallel)* | GPU seam fill, async writes |
+| mesh | 49 s | 26 s *(in parallel)* | fewer GPU hash merges, parallel marching cubes |
+| colorize | 160 s* | 81 s | visibility computed once and cached; exposure from every 3rd image |
+| ingest | 56 s | 37 s | both camera streams decoded concurrently |
+
+<sub>*with multi-view blending before caching. `--set parallel=1` restores one-stage-at-a-time execution (useful on small GPUs); everything also runs with `--device cpu`.</sub>
 
 ## Usage
 
