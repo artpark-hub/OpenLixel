@@ -107,6 +107,16 @@ Without a GPU everything still runs (GLIM CPU modules, torch on CPU), only slowe
 * Map vs the K1's on-board `map.las` (rigidly aligned via the trajectories, no ICP):
   median 3.3 mm, 99.8 % of points within 5 cm.
 
+Further results (scans 2025-11-04-160511 and 2026-01-22-151115):
+
+* Trajectory vs **Lixel Studio's optimised trajectory** (113 m closed loop): ATE RMSE 5 mm,
+  loop closed to 3 mm. 395 m scan: ATE 1.9 cm vs the on-board trajectory (40 submaps).
+* Map sharpness from the same raw points (`crispness.py`): GLIM trajectory 9.6 mm weighted
+  wall thickness vs 10.2 mm (Studio) and 10.6 mm (on-board). `denoise` brings ours to ~4.9 mm
+  (`strong`: ~3.3 mm) while edges and corners move ~1 mm.
+* Colour vs 40 held-out photos (`render_compare.py`, mean |error| 0-255): multi-view blending
+  20.9, single best view 22.0, the K1's own coloured map.las 21.8.
+
 ## Calibration conventions (from the `.xbin` config files)
 
 * `extrinsic_imu_lidar.yaml` = T_imu_lidar; points are stored in the IMU/body frame.
