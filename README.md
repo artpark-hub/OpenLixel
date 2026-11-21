@@ -1,135 +1,268 @@
-# openlixel
+<div align="center">
 
-Open-source, Linux-native, GPU-accelerated processing of **XGRIDS Lixel `.xbin` scans**
-(Lixel Kity K1: Livox MID-360 lidar + IMU + two fisheye cameras) into a cleaned,
-coloured **LAS/LAZ point cloud**, plus optional mesh and 360° panoramas.
+# OpenLixel
 
+**Open-source, GPU-accelerated processing for XGRIDS Lixel K1 scans on Linux.**<br>
+Give it a `.xbin`, get back a cleaned, coloured, georeferenced LAS point cloud.<br>
+No vendor software, no Windows.
+
+![Linux](https://img.shields.io/badge/Linux-native-2ea44f?logo=linux&logoColor=white)
+![CUDA](https://img.shields.io/badge/GPU-CUDA%2012-76b900?logo=nvidia&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12-3776ab?logo=python&logoColor=white)
+![Output](https://img.shields.io/badge/output-LAS%201.4%20%7C%20LAZ%20%7C%20PLY-orange)
+
+<img src="docs/media/hero_orbit.gif" width="760" alt="Fly-around of a coloured OpenLixel map of an industrial hall">
+
+<sub>A 9-minute, 395 m walk through an industrial hall with a Lixel Kity K1 (106 M lidar points), processed end to end by OpenLixel. The roof is cut away for the view.</sub>
+
+</div>
+
+---
+
+## Highlights
+
+|  | |
+|---|---|
+| 🎯 **Matches Lixel Studio** | Trajectory within **5 mm RMSE** of Lixel Studio's optimised trajectory on a 113 m closed loop, the same agreement as the scanner's own on-board SLAM |
+| 🔪 **Sharper surfaces** | Edge-preserving denoising makes walls **~2× thinner** (9.2 → 4.9 mm) while corners move ~1 mm |
+| 🎨 **Better colour** | Against held-out photos, OpenLixel's colour error is **lower than the K1's own coloured map** (20.9 vs 21.8) |
+| 🚶 **Moving objects removed** | People, the operator and vehicles are detected in 3D (DUFOMap) and in images (YOLO11) and kept out of the map |
+| ⚡ **Fast** | A 9-minute scan processes in about **8 min on one GPU**; everything also runs on CPU |
+| 🌍 **Georeferenced** | RTK fixes put the map in UTM/EPSG coordinates (0.7 cm worst error on a synthetic test) |
+| 🔓 **Fully open** | Clean-room `.xbin` reader plus GLIM, DUFOMap, COLMAP and YOLO; nothing from the vendor's software is used |
+
+## Quick start
+
+```bash
+git clone git@github.com:artpark-hub/OpenLixel.git && cd OpenLixel
+cp setup/site.env.example setup/site.env       # point at apptainer if it is not on PATH
+bash setup/install.sh                          # Python env, GLIM + COLMAP containers, weights
+
+env/bin/python -m openlixel run /data/scan.xbin -o work/          # -> work/output/map.las
+env/bin/python -m openlixel run /data/scan.xbin -o work/ --extras # + camera refinement, mesh, 360 panoramas
 ```
-python -m openlixel run SCAN.xbin -o WORKDIR            # -> WORKDIR/output/map.las
+
+On a PBS cluster: `qsub -v XBIN=/data/scan.xbin,OUT=/data/work,ARGS="--extras" jobs/openlixel.pbs`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    X[(".xbin<br/>K1 scan")] --> IN["<b>1 ingest</b><br/>clean-room parser"]
+    IN --> IMG["<b>2 images</b><br/>lens masks · YOLO11<br/>people & vehicles"]
+    IN --> SL["<b>3 slam</b><br/>GLIM · GPU LiDAR-inertial<br/>loop closure"]
+    SL --> MB["<b>4 mapbuild</b><br/>per-point de-skew"]
+    MB --> DY["<b>5 dynamic</b><br/>DUFOMap"]
+    DY --> FI["<b>6 filter</b><br/>outliers · ground"]
+    FI --> DN["<b>7 denoise</b><br/>edge-preserving"]
+    IMG --> SF["<b>8 sfm</b> ·opt<br/>COLMAP refine"]
+    SL --> SF
+    DN --> CO["<b>9 colorize</b><br/>multi-view blend<br/>exposure balance"]
+    SF --> CO
+    IMG --> CO
+    SL --> GE["<b>11 georef</b><br/>RTK → UTM"]
+    CO --> EX["<b>12 export</b>"]
+    GE --> EX
+    EX --> LAS[("map.las<br/>map_1cm.las")]
+    EX --> ME["<b>13 mesh</b> ·opt<br/>GPU TSDF"]
+    IMG --> PA["<b>14 pano</b> ·opt<br/>360° stitching"]
+
+    classDef gpu fill:#1f6f3f,stroke:#3fb950,color:#fff
+    classDef cpu fill:#30363d,stroke:#8b949e,color:#fff
+    classDef io fill:#0d419d,stroke:#58a6ff,color:#fff
+    class IMG,SL,MB,FI,DN,SF,CO,ME,PA gpu
+    class IN,DY,GE,EX cpu
+    class X,LAS io
 ```
 
-No vendor code is used anywhere. The `.xbin` container is read by a clean-room parser
-written from the file format alone (`openlixel/xbin.py`), and every processing step is
-an established open-source method.
+<sub>Green: GPU stages. Every stage writes to `WORKDIR/NN_stage/` and is skipped on re-runs unless its settings or inputs changed, so you can tweak one step and re-run in seconds. GLIM and COLMAP run from their official CUDA containers via apptainer; the rest is Python/PyTorch.</sub>
 
-## Pipeline
+| # | Stage | What it does | Method |
+|---|-------|--------------|--------|
+| 1 | `ingest` | `.xbin` → lidar, calibrated IMU, camera frames, calibration | clean-room XBAG parser (numba) |
+| 2 | `images` | lens/body masks; people & vehicle masks; optional face/plate blur | image statistics + calibrated FOV; **YOLO11x-seg** |
+| 3 | `slam` | LiDAR-inertial odometry, sub-mapping, loop closure, global optimisation | **GLIM** (VGICP-GPU + iSAM2) |
+| 4 | `mapbuild` | every point placed at the pose of its own timestamp | per-point slerp de-skew |
+| 5 | `dynamic` | removes moving objects | **DUFOMap** ray casting |
+| 6 | `filter` | noise removal + ground classification | GPU density & kNN outlier tests, progressive morphological filter |
+| 7 | `denoise` | removes range noise from surfaces, keeps edges | local-plane projection weighted by surface variation |
+| 8 | `sfm` | refines camera poses against the images *(optional)* | **COLMAP** GPU SIFT, triangulation with lidar poses fixed, per-image PnP |
+| 9 | `colorize` | RGB per point, occlusion aware | kb4 projection, depth buffer, log-domain exposure gains, multi-view blending |
+| 10 | `upsample` | fills sparse planar areas *(optional, rarely needed)* | PCA plane sampling |
+| 11 | `georef` | real-world coordinates from RTK *(skipped without GNSS)* | robust 4-DoF fit of the antenna track |
+| 12 | `export` | LAS 1.4 / LAZ + 1 cm copy + trajectory | laspy / lazrs |
+| 13 | `mesh` | coloured triangle mesh *(optional)* | sparse GPU TSDF + marching cubes |
+| 14 | `pano` | gravity-levelled 360° panoramas *(optional)* | dual-fisheye stitching |
+| – | `fuse` | merges several processed scans | yaw search + FFT correlation, robust ICP |
 
-| # | Stage | What it does | Method | GPU |
-|---|-------|--------------|--------|-----|
-| 1 | `ingest` | `.xbin` → lidar (body frame), calibrated IMU, camera frames, calibration | clean-room XBAG parser (numba) | – |
-| 2 | `images` | camera validity masks; people/vehicle masks; optional face/plate blur | image statistics + calibrated FOV; **YOLO11x-seg** | ✅ |
-| 3 | `slam` | LiDAR-inertial odometry, sub-mapping, loop closure, global optimisation | **GLIM** (VGICP-GPU + iSAM2) | ✅ |
-| 4 | `mapbuild` | every point placed at the pose of its own timestamp (de-skew) | per-point slerp | ✅ |
-| 5 | `dynamic` | removes moving objects | **DUFOMap** ray casting | – |
-| 6 | `filter` | noise removal + ground classification | voxel density + statistical outlier removal (GPU kNN), progressive morphological ground filter | ✅ |
-| 7 | `denoise` | removes lidar range noise from surfaces, keeps edges | weighted local-plane projection, strength set by surface variation | ✅ |
-| 8 | `sfm` | refines camera poses against image evidence (optional) | **COLMAP** GPU SIFT on pinhole-rectified frames, triangulation with lidar poses fixed, per-image robust PnP | ✅ |
-| 9 | `colorize` | RGB per point, occlusion aware, exposure balanced | kb4 projection, depth buffer, log-domain gain solve, multi-view blending | ✅ |
-| 10 | `upsample` | fills sparse planar areas (optional, `--only upsample`) | PCA plane sampling | ✅ |
-| 11 | `georef` | real-world coordinates from RTK fixes (skipped without GNSS) | robust 4-DoF fit of antenna track to UTM/EPSG | – |
-| 12 | `export` | LAS 1.4 (format 7) / LAZ + 1 cm thinned copy + trajectory | laspy / lazrs | ✅ |
-| 13 | `mesh` | coloured triangle mesh (optional) | sparse TSDF from lidar rays + marching cubes | ✅ |
-| 14 | `pano` | gravity-levelled 360° equirectangular panoramas (optional) | dual-fisheye stitching | ✅ |
-| – | `fuse` | merges several processed scans | yaw search + FFT BEV correlation, robust ICP | ✅ |
+## Results
 
-Core stages run by default; `--extras` adds `sfm`, `mesh`, `pano`.
-Each stage writes to `WORKDIR/NN_stage/` and is skipped on re-runs unless its settings
-or its inputs changed, so you can tweak one stage and re-run cheaply.
+All numbers below come from real K1 scans and are reproducible with the scripts in [`tools/`](tools).
+
+### Trajectory accuracy vs Lixel Studio
+
+<img src="docs/media/trajectory_vs_studio.png" alt="OpenLixel, K1 on-board and Lixel Studio trajectories overlaid, and their deviation over time">
+
+On a 113 m closed loop, OpenLixel's GLIM trajectory and the K1's on-board trajectory both
+stay within **5 mm RMSE** of Lixel Studio's final optimised trajectory, and the loop closes
+to 3 mm. On a 395 m walk (40 submaps) OpenLixel stays within **1.9 cm** of the on-board
+trajectory.
+
+| Scan | Path | vs Lixel Studio | vs K1 on-board | Map vs on-board `map.las` |
+|---|---|---|---|---|
+| room, 2026-11-19 | 36 m | – | 6 mm | 3.2 mm median, 99.9 % < 5 cm |
+| lab, short, 2025-11-04 | 13 m | – | 7 mm | 5.2 mm median, 97.6 % < 5 cm |
+| lab, loop, 2025-11-04 | 113 m | **5 mm** | 8 mm | – |
+| hall, 2026-01-22 | 395 m | – | 19 mm | 16 mm median, 95.6 % < 5 cm |
+
+### Sharper surfaces
+
+<table><tr>
+<td width="42%"><img src="docs/media/denoise_toggle.gif" alt="Wall slice toggling between raw lidar and denoised"></td>
+<td>
+
+A 4 × 4 m horizontal slice through walls and furniture, 1 m above the floor.
+The MID-360's range noise makes walls ~1.5 cm thick. `denoise` projects points onto
+their local surface **only where the surface is flat**, so corners and small objects keep
+their shape.
+
+| | wall thickness* | edges move |
+|---|---|---|
+| raw | 9.2 mm | – |
+| `denoise` (default) | **4.9 mm** | ~1 mm |
+| `denoise.preset=strong` | 3.3 mm | ~5 mm |
+
+<sub>*count-weighted plane thickness over 0.25 m cells (`tools/crispness.py`). Built from the same raw points, OpenLixel's trajectory gives slightly crisper maps than Lixel Studio's (9.6 vs 10.2 mm).</sub>
+</td></tr></table>
+
+### Colour
+
+<img src="docs/media/colour_compare.jpg" alt="Held-out photo, OpenLixel render and K1 on-board map render from the same viewpoint">
+
+The coloured maps are rendered from the exact pose of photos that were **held out** of
+colouring and compared pixel by pixel (`tools/render_compare.py`, 40 photos, people masked):
+
+| Map | mean colour error (0–255) |
+|---|---|
+| **OpenLixel** (multi-view blending + exposure balancing) | **20.9** |
+| K1 on-board `map.las` | 21.8 |
+| OpenLixel, single best view per point | 22.0 |
+
+<sub>People are blurred in this README; in the pipeline that is `--set images.anonymize=true`.</sub>
+
+### Moving objects removed
+
+<img src="docs/media/dynamic_removal.jpg" alt="Map in grey with removed moving-object points in red">
+
+DUFOMap ray-casts every scan; anything that occupied space that was later seen empty is a
+moving object. On the hall scan that is 1 M points (red), mostly the operator's legs
+following the scanner and passers-by. In the images, YOLO11 masks people and vehicles so
+they never paint the map.
+
+### 360° panoramas and floor plans
+
+<table><tr>
+<td width="50%"><img src="docs/media/panorama_pan.gif" alt="Panning across a 360 degree panorama"><br><sub>Gravity-levelled 360° panorama stitched from the two fisheyes (`--extras`).</sub></td>
+<td width="50%"><img src="docs/media/floorplan_hall.jpg" alt="Top-down floor plan of the hall"><br><sub>Top-down view of the hall map below 2.5 m (`tools/preview.py`): straight walls over its full length, floor markings in colour.</sub></td>
+</tr></table>
+
+### Performance
+
+One NVIDIA H200, times in minutes:
+
+| Scan | Duration | Lidar points | Core pipeline | With `--extras` |
+|---|---|---|---|---|
+| lab, short | 1.6 min | 19 M | 2.5 | 4.6 |
+| room | 4.5 min | 50 M | 4.9 | 10 |
+| lab, loop | 7.9 min | 92 M | 6.8 | 13 |
+| hall | 9.1 min | 106 M | 8.0 | ~17 |
+
+<sub>Core = ingest → export. Most of the extra time is COLMAP camera refinement, which changes camera poses by only ~1 mm on these scans, so it is optional.</sub>
 
 ## Usage
 
 ```bash
-# full run on a GPU node of a PBS cluster (submit from the repository root)
-qsub -v XBIN=/path/scan.xbin,OUT=/path/work,ARGS="--extras" jobs/openlixel.pbs
-
-# interactive
-env/bin/python -m openlixel run scan.xbin -o work --extras
-env/bin/python -m openlixel run scan.xbin -o work --only colorize+export     # re-run part
-env/bin/python -m openlixel run scan.xbin -o work --set colorize.window=1.0 --set export.format=laz
-env/bin/python -m openlixel run scan.xbin -o work --set slam.engine=onboard  # use the K1's own trajectory
-env/bin/python -m openlixel fuse work_a work_b -o fused                      # merge scans
-env/bin/python -m openlixel info scan.xbin                                   # what is inside
+env/bin/python -m openlixel run scan.xbin -o work --only colorize+export       # re-run part of it
+env/bin/python -m openlixel run scan.xbin -o work --set export.format=laz       # any setting
 env/bin/python -m openlixel run scan.xbin -o work --set denoise.preset=strong   # or =off
-env/bin/python -m openlixel run scan.xbin -o work --set georef.crs_epsg=32643   # force a CRS
+env/bin/python -m openlixel run scan.xbin -o work --set images.anonymize=true   # blur people in outputs
+env/bin/python -m openlixel run scan.xbin -o work --set slam.engine=onboard     # use the K1's own trajectory
+env/bin/python -m openlixel run scan.xbin -o work --device cpu                  # no GPU
+env/bin/python -m openlixel fuse work_a work_b -o fused                         # merge overlapping scans
+env/bin/python -m openlixel info scan.xbin                                      # what is inside a scan
 ```
 
-Evaluation tools (`tools/`):
+All settings and defaults live in [`openlixel/config.py`](openlixel/config.py); override with
+`--config my.yaml` (deep-merged) or `--set section.key=value`. `qsub -v` splits values on
+commas, so separate stage lists with `+` inside `ARGS`.
 
-* `compare_maps.py WORK REF.las`: nearest-neighbour agreement with another map (e.g. on-board).
-* `compare_traj.py REF EST...`: ATE and drift between trajectories (ours, on-board, Lixel Studio).
-* `crispness.py WORK name=traj|cloud ...`: wall/floor thickness, a ground-truth-free quality score.
-* `render_compare.py WORK [--ref REF.las]`: renders coloured maps from real camera poses and
-  scores them against the photos (use `--set colorize.holdout_every=10` for held-out photos).
-* `preview.py MAP.las OUT`: top-down and side quick-look images.
+**Outputs** (`WORKDIR/output/`): `map.las` (full density, LAS 1.4 point format 7 with RGB,
+intensity, GPS time and classification), `map_1cm.las`, `trajectory.txt` (TUM format, IMU
+frame), `summary.json`, and with `--extras` `mesh.ply` and `panoramas/`.
+LAS classes: 1 unclassified, 2 ground (noise is dropped by default).
 
-All settings and defaults are in `openlixel/config.py`; override with `--config my.yaml`
-(deep-merged) or `--set section.key=value`. Note `qsub -v` splits on commas, so use
-`+` to separate stage lists inside `ARGS`.
+**Georeferencing**: if the scan folder has the K1's `project_data/gnss.csv`, RTK-fixed records
+are matched to the antenna position on the trajectory (lever arm from `extrinsic_rtk.yaml`)
+and the map is written in UTM (zone chosen automatically, or `georef.crs_epsg`) with the CRS
+embedded. Verified on synthetic fixes from a real 395 m trajectory (1.5 cm noise, 5 %
+multipath outliers): heading error 0.004°, worst position error 0.7 cm. Not yet tried on
+real RTK data.
 
-Outputs (`WORKDIR/output/`): `map.las` (full density), `map_1cm.las`, `trajectory.txt`
-(TUM: t x y z qx qy qz qw, IMU frame), `summary.json`, and with `--extras` `mesh.ply`
-and `panoramas/`.
+## Evaluation tools
 
-LAS classes: 1 unclassified, 2 ground (noise class 7 is dropped by default).
+| Tool | Purpose |
+|---|---|
+| `tools/compare_maps.py WORK REF.las` | nearest-neighbour agreement with another map |
+| `tools/compare_traj.py REF EST…` | ATE and drift between trajectories (ours, on-board, Lixel Studio) |
+| `tools/crispness.py WORK name=traj\|cloud…` | wall thickness: a quality score that needs no ground truth |
+| `tools/render_compare.py WORK [--ref REF.las]` | renders coloured maps from real camera poses and scores them against photos |
+| `tools/preview.py MAP.las OUT` | top-down and side quick-look images |
+| `tools/make_media.py` | regenerates the figures in this README |
 
-**Georeferencing**: with an RTK fix stream in the scan's `project_data/gnss.csv` (K1 format:
-`timestamp,status,latitude,longitude,altitude,…`), status 4 (RTK fixed) records are matched
-to the antenna position on the trajectory (lever arm from `extrinsic_rtk.yaml`) and the map
-is written in UTM (zone picked automatically, or `georef.crs_epsg`) with the CRS embedded.
-Verified on synthetic fixes (real 395 m trajectory, 1.5 cm noise, 5 % multipath outliers):
-heading error 0.004°, worst position error 0.7 cm over a 147 m map. None of the test scans
-contained GNSS data, so it has not been run on real RTK fixes yet.
+## Setup details
 
-## Setup
+* Python 3.12 venv in `env/` with torch (CUDA 12.6), numba, laspy, rosbags, ultralytics,
+  dufomap, pypatchworkpp, scikit-image, pyproj ([`setup/requirements.txt`](setup/requirements.txt)).
+* Containers in `containers/`: `koide3/glim_ros2:jazzy_cuda12.5` and `colmap/colmap` (CUDA),
+  unpacked to sandboxes so they start instantly where squashfuse is unavailable. CUDA 12.5
+  images need NVIDIA driver ≥ 555.
+* Offline compute nodes are fine: `setup/install.sh` fetches everything (weights included) on
+  a machine with internet.
+* [`setup/openssl-classic.cnf`](setup/openssl-classic.cnf): some networks drop OpenSSL 3.5's
+  post-quantum TLS handshakes; pip and downloads then use classic key exchange.
 
-```bash
-cp setup/site.env.example setup/site.env   # set the apptainer path if it is not on PATH
-bash setup/install.sh     # python env, GLIM + COLMAP containers, model weights
-```
-
-* Python 3.12 venv in `env/` (torch cu126, numba, laspy, rosbags, ultralytics, dufomap,
-  pypatchworkpp, scikit-image, …: `setup/requirements.txt`).
-* Containers in `containers/`: `koide3/glim_ros2:jazzy_cuda12.5` and `colmap/colmap`
-  (CUDA), unpacked to sandboxes because squashfuse is not available on this cluster.
-  CUDA 12.5 images need NVIDIA driver ≥ 555 (cluster has 570).
-* Compute nodes are offline: everything (weights included) is fetched on the login node.
-* `setup/openssl-classic.cnf`: the bundled OpenSSL 3.5 offers post-quantum key shares that
-  this network drops, so pip/downloads use classic TLS groups.
-
-Without a GPU everything still runs (GLIM CPU modules, torch on CPU), only slower; use
-`--device cpu`.
-
-## Validation (scan `jjj_2026-11-19-114433`, 4.5 min, 36 m walk, 50 M points)
-
-* `ingest` vs XGRIDS' own unpacker: identical point counts; xyz within 0.008 mm, point
-  times within 0.24 µs, IMU within 1.6e-6, same 805 + 805 image timestamps.
-* `slam` (GLIM) vs the scanner's on-board trajectory: ATE RMSE 4 mm over 36 m.
-* Map vs the K1's on-board `map.las` (rigidly aligned via the trajectories, no ICP):
-  median 3.3 mm, 99.8 % of points within 5 cm.
-
-Further results (scans 2025-11-04-160511 and 2026-01-22-151115):
-
-* Trajectory vs **Lixel Studio's optimised trajectory** (113 m closed loop): ATE RMSE 5 mm,
-  loop closed to 3 mm. 395 m scan: ATE 1.9 cm vs the on-board trajectory (40 submaps).
-* Map sharpness from the same raw points (`crispness.py`): GLIM trajectory 9.6 mm weighted
-  wall thickness vs 10.2 mm (Studio) and 10.6 mm (on-board). `denoise` brings ours to ~4.9 mm
-  (`strong`: ~3.3 mm) while edges and corners move ~1 mm.
-* Colour vs 40 held-out photos (`render_compare.py`, mean |error| 0-255): multi-view blending
-  20.9, single best view 22.0, the K1's own coloured map.las 21.8.
-
-## Calibration conventions (from the `.xbin` config files)
+<details>
+<summary><b>Calibration conventions</b> (from the config files inside the <code>.xbin</code>)</summary>
 
 * `extrinsic_imu_lidar.yaml` = T_imu_lidar; points are stored in the IMU/body frame.
-* `extrinsic_camera_lidar.yaml` = T_cam0_lidar; `camera_1.camera_pose` = T_cam0_cam1;
-  so T_imu_cam0 = T_imu_lidar · T_cam0_lidar⁻¹ and T_imu_cam1 = T_imu_cam0 · T_cam0_cam1.
-* `imu.yaml` (imu_tk style): a = Ta·Ka·(a_raw − Ba), ω = Tg·Kg·(ω_raw − Bg);
-  raw IMU values are zig-zag sint32 in units of 1e-4.
-* Cameras: Kannala-Brandt kb4 fisheye (= OpenCV fisheye = COLMAP OPENCV_FISHEYE);
+* `extrinsic_camera_lidar.yaml` = T_cam0_lidar; `camera_1.camera_pose` = T_cam0_cam1, so
+  T_imu_cam0 = T_imu_lidar · T_cam0_lidar⁻¹ and T_imu_cam1 = T_imu_cam0 · T_cam0_cam1.
+* `imu.yaml` (imu_tk style): a = Ta·Ka·(a_raw − Ba), ω = Tg·Kg·(ω_raw − Bg); raw IMU values are
+  zig-zag sint32 in units of 1e-4.
+* Cameras: Kannala–Brandt kb4 fisheye (= OpenCV fisheye = COLMAP `OPENCV_FISHEYE`);
   `camera_left_main` = camera_0, `camera_right_main` = camera_1.
+* `extrinsic_rtk.yaml`: `xyz_default` (or `xyz_custom`) is the RTK antenna position in the IMU frame.
+
+</details>
+
+<details>
+<summary><b>Ingest validation</b> against XGRIDS' own unpacker</summary>
+
+Identical point counts (50,031,372 on the test scan); xyz within 0.008 mm, per-point times
+within 0.24 µs, IMU within 1.6e-6, the same 805 + 805 camera frames with identical timestamps.
+
+</details>
 
 ## Credits
 
-GLIM (K. Koide et al.), DUFOMap (D. Duberg, Q. Zhang et al.), Patchwork++ (S. Lee et al.),
-COLMAP (J. Schönberger), Ultralytics YOLO, rosbags, laspy. See each project for licences
-(GLIM: MIT, DUFOMap: BSD-3, Patchwork++: BSD-2, COLMAP: BSD, Ultralytics: AGPL-3.0 — the
-segmentation stage is optional if AGPL is a concern).
+OpenLixel stands on excellent open-source work: [GLIM](https://github.com/koide3/glim)
+(K. Koide et al., MIT), [DUFOMap](https://github.com/KTH-RPL/dufomap) (D. Duberg, Q. Zhang
+et al., BSD-3), [COLMAP](https://github.com/colmap/colmap) (J. Schönberger, BSD),
+[Ultralytics YOLO](https://github.com/ultralytics/ultralytics) (AGPL-3.0),
+[Patchwork++](https://github.com/url-kaist/patchwork-plusplus) (BSD-2),
+[rosbags](https://gitlab.com/ternaris/rosbags), [laspy](https://github.com/laspy/laspy) and
+[PyTorch](https://pytorch.org). The people/vehicle segmentation stage is optional
+(`--set images.segment=false`) if the AGPL licence of Ultralytics is a concern.
+
+*Lixel, Lixel Kity K1 and Lixel Studio are products of XGRIDS. OpenLixel is an independent
+project and is not affiliated with or endorsed by XGRIDS.*
