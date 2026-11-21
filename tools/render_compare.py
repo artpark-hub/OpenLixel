@@ -51,6 +51,8 @@ def main():
     ap.add_argument("work")
     ap.add_argument("--stage", default="colorize")
     ap.add_argument("--ref", default="")
+    ap.add_argument("--ref-poses", default="", help="trajectory in the --ref map's frame (default: K1 on-board poses)")
+    ap.add_argument("--ref-name", default="reference")
     ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--out", default="")
     a = ap.parse_args()
@@ -62,10 +64,13 @@ def main():
     traj = Trajectory.load_tum(os.path.join(a.work, "03_slam", "trajectory.tum"))
     if a.ref:
         r = read_las(a.ref)
-        on = Trajectory.load_csv(os.path.join(a.work, "01_ingest", "project_data", "poses.csv"))
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from compare_traj import load
+        on = load(a.ref_poses) if a.ref_poses else \
+            Trajectory.load_csv(os.path.join(a.work, "01_ingest", "project_data", "poses.csv"))
         t = on.t[(on.t >= traj.t[0]) & (on.t <= traj.t[-1])]
         R, tt = umeyama(on.at(t)[1], traj.at(t)[1])              # reference frame -> ours
-        maps["reference"] = (torch.as_tensor(r["xyz"] @ R.T + tt, device=dev),
+        maps[a.ref_name] = (torch.as_tensor(r["xyz"] @ R.T + tt, device=dev),
                              torch.as_tensor(r["rgb"], device=dev))
     scan = Scan(os.path.join(a.work, "01_ingest"))
     cams = {c["name"]: c for c in scan.cal.cameras}

@@ -23,9 +23,10 @@ No vendor software, no Windows.
 
 |  | |
 |---|---|
-| 🎯 **Matches Lixel Studio** | Trajectory within **5 mm RMSE** of Lixel Studio's optimised trajectory on a 113 m closed loop, the same agreement as the scanner's own on-board SLAM |
-| 🔪 **Sharper surfaces** | Edge-preserving denoising makes walls **~2× thinner** (9.2 → 4.9 mm) while corners move ~1 mm |
-| 🎨 **Better colour** | Against held-out photos, OpenLixel's colour error is **lower than the K1's own coloured map** (20.9 vs 21.8) |
+| 🎯 **Close to Lixel Studio** | Measured against Lixel Studio's own output: floor noise **4.6 mm (Studio 4.6 mm)**, trajectory within 7 mm of Studio's over 233 m, 99.3 % of Studio's points covered ([full comparison](#vs-lixel-studio)) |
+| 🔪 **Clean surfaces** | Best-measurement selection + edge-preserving denoising: walls 3× thinner than the raw scan, without distorting real shapes (checked against a CAD model) |
+| 🎨 **Colour** | Multi-view blending with exposure balancing; colour error within ~3 % of Lixel Studio against real photos |
+| ✨ **Gaussian splats** | Optional `--splat`: lidar-initialised 3D Gaussian Splatting (gsplat) in ~6 min, standard `.ply` for any splat viewer |
 | 🚶 **Moving objects removed** | People, the operator and vehicles are detected in 3D (DUFOMap) and in images (YOLO11) and kept out of the map |
 | ⚡ **Fast** | A 9-minute, 106 M-point scan, every stage included, in **6.8 min on one GPU** (stages run in parallel); everything also runs on CPU |
 | 🌍 **Georeferenced** | RTK fixes put the map in UTM/EPSG coordinates (0.7 cm worst error on a synthetic test) |
@@ -40,6 +41,7 @@ bash setup/install.sh                          # Python env, GLIM + COLMAP conta
 
 env/bin/python -m openlixel run /data/scan.xbin -o work/          # -> work/output/map.las
 env/bin/python -m openlixel run /data/scan.xbin -o work/ --extras # + camera refinement, mesh, 360 panoramas
+env/bin/python -m openlixel run /data/scan.xbin -o work/ --splat  # + 3D Gaussian splat (output/splat.ply)
 ```
 
 On a PBS cluster: `qsub -v XBIN=/data/scan.xbin,OUT=/data/work,ARGS="--extras" jobs/openlixel.pbs`.
@@ -54,7 +56,7 @@ flowchart LR
     SL --> MB["<b>4 mapbuild</b><br/>per-point de-skew"]
     MB --> DY["<b>5 dynamic</b><br/>DUFOMap"]
     DY --> FI["<b>6 filter</b><br/>outliers · ground"]
-    FI --> DN["<b>7 denoise</b><br/>edge-preserving"]
+    FI --> DN["<b>7 denoise</b><br/>best-measurement selection<br/>edge-preserving smoothing"]
     IMG --> SF["<b>8 sfm</b> ·opt<br/>COLMAP refine"]
     SL --> SF
     DN --> CO["<b>9 colorize</b><br/>multi-view blend<br/>exposure balance"]
@@ -66,11 +68,12 @@ flowchart LR
     EX --> LAS[("map.las<br/>map_1cm.las")]
     EX --> ME["<b>13 mesh</b> ·opt<br/>GPU TSDF"]
     IMG --> PA["<b>14 pano</b> ·opt<br/>360° stitching"]
+    CO --> SP["<b>15 splat</b> ·opt<br/>gsplat 3DGS<br/>lidar-initialised"]
 
     classDef gpu fill:#1f6f3f,stroke:#3fb950,color:#fff
     classDef cpu fill:#30363d,stroke:#8b949e,color:#fff
     classDef io fill:#0d419d,stroke:#58a6ff,color:#fff
-    class IMG,SL,MB,FI,DN,SF,CO,ME,PA gpu
+    class IMG,SL,MB,FI,DN,SF,CO,ME,PA,SP gpu
     class IN,DY,GE,EX cpu
     class X,LAS io
 ```
@@ -85,7 +88,7 @@ flowchart LR
 | 4 | `mapbuild` | every point placed at the pose of its own timestamp | per-point slerp de-skew |
 | 5 | `dynamic` | removes moving objects | **DUFOMap** ray casting |
 | 6 | `filter` | noise removal + ground classification | GPU density & kNN outlier tests, progressive morphological filter |
-| 7 | `denoise` | removes range noise from surfaces, keeps edges | local-plane projection weighted by surface variation |
+| 7 | `denoise` | keeps the best (closest-range) measurements, then smooths surfaces while keeping edges | per-voxel range selection; local-plane projection weighted by surface variation |
 | 8 | `sfm` | refines camera poses against the images *(optional)* | **COLMAP** GPU SIFT, triangulation with lidar poses fixed, per-image PnP |
 | 9 | `colorize` | RGB per point, occlusion aware | kb4 projection, depth buffer, log-domain exposure gains, multi-view blending |
 | 10 | `upsample` | fills sparse planar areas *(optional, rarely needed)* | PCA plane sampling |
@@ -93,11 +96,47 @@ flowchart LR
 | 12 | `export` | LAS 1.4 / LAZ + 1 cm copy + trajectory | laspy / lazrs |
 | 13 | `mesh` | coloured triangle mesh *(optional)* | sparse GPU TSDF + marching cubes |
 | 14 | `pano` | gravity-levelled 360° panoramas *(optional)* | dual-fisheye stitching |
+| 15 | `splat` | 3D Gaussian Splatting *(optional, `--splat`)* | **gsplat**, lidar-initialised, standard densification, per-image exposure |
 | – | `fuse` | merges several processed scans | yaw search + FFT correlation, robust ICP |
 
 ## Results
 
 All numbers below come from real K1 scans and are reproducible with the scripts in [`tools/`](tools).
+
+### vs Lixel Studio
+
+Measured on a 12-minute, 233 m scan (`bsse_lab`) for which we have **Lixel Studio's own
+processed output**. All maps are brought into one frame through their trajectories
+(`tools/vs_reference.py`); colour is scored by rendering each map from 30 real camera poses
+and comparing with the photos (`tools/render_compare.py`).
+
+| Measure | OpenLixel | Lixel Studio | K1 on-board |
+|---|---|---|---|
+| Trajectory difference from Studio (RMSE) | 6.8 mm | — | 4.6 mm |
+| Map agreement with Studio (median NN) | **7.1 mm** | — | 8.4 mm |
+| Coverage of Studio's points (< 5 cm) | 99.3 % | — | 99.7 % |
+| Floor noise (std per 1 m tile) | **4.6 mm** | 4.6 mm | 11.9 mm |
+| Wall thickness (median / weighted) | 3.4 / 6.7 mm | **0.9 / 4.6 mm** | 10.2 / 11.7 mm |
+| Fit to a CAD model of a lab robot (median) | 6.7 mm | **5.8 mm** | 7.4 mm |
+| Colour error vs photos (0–255) | 23.6 | **22.8** | – |
+
+Floor noise ties Studio and our map agrees with Studio's better than the scanner's own map
+does; Studio still produces thinner walls, a slightly better CAD fit and ~3 % better colour.
+Two lessons from closing the gap: smoothing harder makes walls thinner but *distorts* real
+shapes (the CAD fit gets worse), whereas **keeping only the closest-range measurement of
+each surface** improves every measure at once.
+
+### Gaussian splats
+
+<img src="docs/media/splat_vs_photo.jpg" alt="Held-out photo and OpenLixel Gaussian splat render from the same pose">
+
+`--splat` trains a 3D Gaussian Splatting model with [gsplat](https://github.com/nerfstudio-project/gsplat)
+from the fisheye frames (rectified to perspective views on the GPU, people masked), starting
+from the coloured lidar map. On `bsse_lab`: **23.2 dB PSNR / 0.80 SSIM on held-out photos**,
+1.4 M Gaussians, 6 min on one H200, written as a standard 3DGS `.ply`. Standard 3DGS
+densification beat gsplat's MCMC strategy here: MCMC relocation pulled Gaussians off the
+lidar surfaces and quality fell during training. Known limits: floor texture near the camera
+is soft (the lidar barely sees the floor there) and distant regions are blurrier.
 
 ### Trajectory accuracy vs Lixel Studio
 
@@ -122,17 +161,21 @@ trajectory.
 <td>
 
 A 4 × 4 m horizontal slice through walls and furniture, 1 m above the floor.
-The MID-360's range noise makes walls ~1.5 cm thick. `denoise` projects points onto
-their local surface **only where the surface is flat**, so corners and small objects keep
-their shape.
+The MID-360's range noise makes walls ~1.5 cm thick. `denoise` first keeps, for every
+10 cm cell, only the measurements taken from close to the nearest range that cell was seen
+from (far, noisier repeats are dropped; cells seen only from far keep their points), then
+projects points onto their local surface **only where the surface is flat**, so corners and
+small objects keep their shape. Measured on `bsse_lab` against a CAD model of a lab robot:
 
-| | wall thickness* | edges move |
-|---|---|---|
-| raw | 9.2 mm | – |
-| `denoise` (default) | **4.9 mm** | ~1 mm |
-| `denoise.preset=strong` | 3.3 mm | ~5 mm |
+| | walls (median / weighted)* | floor noise | CAD fit (median) |
+|---|---|---|---|
+| raw | 12.0 / 12.8 mm | 15.0 mm | 7.7 mm |
+| smoothing only | 7.7 / 8.4 mm | 9.5 mm | 7.7 mm |
+| smoothing, `strong` preset | 3.5 / 6.3 mm | 7.7 mm | 8.7 mm ✗ |
+| **selection + smoothing (default)** | **3.4 / 6.7 mm** | **4.6 mm** | **6.7 mm** |
+| Lixel Studio | 0.9 / 4.6 mm | 4.6 mm | 5.8 mm |
 
-<sub>*count-weighted plane thickness over 0.25 m cells (`tools/crispness.py`). Built from the same raw points, OpenLixel's trajectory gives slightly crisper maps than Lixel Studio's (9.6 vs 10.2 mm).</sub>
+<sub>*plane thickness over 0.25 m cells (`tools/crispness.py`). Stronger smoothing thins walls but distorts real shapes (worse CAD fit); selection improves everything at once.</sub>
 </td></tr></table>
 
 ### Colour

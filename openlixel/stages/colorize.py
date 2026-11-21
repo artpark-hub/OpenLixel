@@ -69,19 +69,13 @@ class Projector:
         scan = ctx.scan()
         self.cams = {c["name"]: c for c in scan.cal.cameras}
         self.masks = {k: torch.as_tensor(v, device=self.dev) for k, v in load_masks(ctx, scan.cal.cameras).items()}
-        self.refined = {}
-        p = os.path.join(ctx.stage_dir("sfm", create=False), "camera_poses.npz")
-        if ctx.has("sfm") and os.path.exists(p):
-            z = np.load(p, allow_pickle=True)
-            self.refined = dict(zip(z["keys"], z["T_world_cam"]))
-            log(f"using {len(self.refined)} SfM-refined camera poses")
+        from .sfm import PoseCorrector
+        self.poses = PoseCorrector(ctx, traj, self.cams)
+        if self.poses.refined:
+            log(f"using {len(self.poses.refined)} SfM-refined camera poses (corrections interpolated for the rest)")
 
     def T_cam_world(self, cam, t, path):
-        key = f"{cam}/{os.path.basename(path)}"
-        if key in self.refined:
-            return np.linalg.inv(self.refined[key])
-        T_wb = self.traj.T_at(t)
-        return np.linalg.inv(T_wb @ self.cams[cam]["T_imu_cam"])
+        return np.linalg.inv(self.poses.T_world_cam(cam, t, f"{cam}/{os.path.basename(path)}"))
 
     def observe(self, cam, t, path, img=None):
         """-> (point index [sorted order], score, u, v) of points visible in this image."""
@@ -165,6 +159,7 @@ def run(ctx):
         futs = [pool.submit(_decode, image_source(ctx, c, f), dev) for c, _, f in js[:8]]
         for k, (c, t, f) in enumerate(js):
             img = futs[k].result()
+            futs[k] = None                      # drop the reference: decoded images live on the GPU
             if k + 8 < len(js):
                 c2, _, f2 = js[k + 8]
                 futs.append(pool.submit(_decode, image_source(ctx, c2, f2), dev))
@@ -222,7 +217,7 @@ def run(ctx):
     # ---- pass C: blend every view scoring within `blend_margin` of the point's best view,
     # weighted by exp(-(score - best) / blend_tau): sharp, near-axis views dominate, but a
     # single noisy/misregistered image can no longer decide a point's colour on its own.
-    margin, tau = cfg.get("blend_margin", 0.15), cfg.get("blend_tau", 0.05)
+    margin, tau = cfg.get("blend_margin", 1.0), cfg.get("blend_tau", 0.4)
     acc = torch.zeros((N, 3), dtype=torch.float32, device=dev)
     wsum = torch.zeros(N, dtype=torch.float32, device=dev)
     for k, c, t, f, img in images_iter(jobs):

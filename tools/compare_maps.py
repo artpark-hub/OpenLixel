@@ -22,6 +22,8 @@ ap.add_argument("work")
 ap.add_argument("ref")
 ap.add_argument("--stage", default="")
 ap.add_argument("--onboard-poses", default="")
+ap.add_argument("--ref-poses", default="", help="trajectory in the reference map's frame (e.g. Lixel Studio "
+                "high_frequency_poses.csv); default: the K1 on-board poses.csv")
 a = ap.parse_args()
 
 stages = [a.stage] if a.stage else ["colorize", "denoise", "filter", "dynamic", "mapbuild"]
@@ -37,8 +39,10 @@ xyz = np.asarray(cloud["xyz"])
 print(f"ours: {src}  {len(xyz):,} points")
 
 est = Trajectory.load_tum(os.path.join(a.work, "03_slam", "trajectory.tum"))
-pp = a.onboard_poses or os.path.join(a.work, "01_ingest", "project_data", "poses.csv")
-ref_tr = Trajectory.load_csv(pp)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from compare_traj import load  # noqa: E402
+pp = a.ref_poses or a.onboard_poses or os.path.join(a.work, "01_ingest", "project_data", "poses.csv")
+ref_tr = load(pp)
 t = ref_tr.t[(ref_tr.t >= est.t[0]) & (ref_tr.t <= est.t[-1])]
 R, tr = umeyama(est.at(t)[1], ref_tr.at(t)[1])
 xyz = xyz @ R.T + tr

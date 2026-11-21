@@ -1,4 +1,11 @@
-"""DENOISE: edge-preserving surface smoothing on the GPU.
+"""DENOISE: best-measurement selection + edge-preserving surface smoothing on the GPU.
+
+Selection: the MID-360's range noise grows with distance and every surface is measured many
+times, often from far away. In each `select_voxel` cell only points measured from close to
+the nearest range seen for that cell are kept (range <= max(ratio * r_min, r_min + slack)).
+A cell seen only from far keeps its far points, so coverage is unchanged. On the bsse_lab
+scan this alone took the floor noise from 9.5 to 4.4 mm (Lixel Studio: 4.6 mm) and improved
+the fit to a CAD model, keeping ~30 % of the points.
 
 The MID-360's range noise makes flat surfaces ~1.5 cm thick. Each point is projected onto
 the plane fitted (weighted PCA) to its k nearest neighbours. The projection strength fades
@@ -64,16 +71,36 @@ def denoise(xyz, device, k=64, cell=0.15, support_voxel=0.02, sigma=0.08, sv_ful
 PRESETS = {"strong": {"k": 96, "cell": 0.25, "support_voxel": 0.03, "sigma": 0.12}}
 
 
+def select_best(xyz, rng_m, device, voxel=0.10, ratio=1.25, slack=0.5):
+    """Mask of points measured from close to the nearest range seen in their voxel."""
+    import torch
+    from ..gpu import hash3
+    X = torch.as_tensor(xyz - xyz.mean(0), dtype=torch.float32, device=device)
+    r = torch.as_tensor(rng_m, dtype=torch.float32, device=device)
+    _, inv = torch.unique(hash3(torch.floor(X / voxel).long()), return_inverse=True)
+    rmin = torch.full((int(inv.max()) + 1,), float("inf"), device=device).scatter_reduce_(0, inv, r, reduce="amin")
+    return (r <= torch.maximum(rmin * ratio, rmin + slack)[inv]).cpu().numpy()
+
+
 def run(ctx):
     cfg = dict(ctx.cfg["denoise"])
     cfg.update(PRESETS.get(cfg.get("preset", "normal"), {}))
     d = ctx.stage_dir(NAME)
     src, src_stage = ctx.latest_cloud(NAME)
     cloud = load_cloud(src)
+    n_in = len(cloud["xyz"])
+    if cfg.get("select", True) and "frame" in cloud:
+        origins = np.load(os.path.join(ctx.stage_dir("mapbuild", create=False), "frame_origin.npy"))
+        rng_m = np.linalg.norm(cloud["xyz"] - origins[cloud["frame"]], axis=1)
+        keep = select_best(cloud["xyz"], rng_m, ctx.device, cfg.get("select_voxel", 0.10),
+                           cfg.get("select_ratio", 1.25), cfg.get("select_slack", 0.5))
+        cloud = {k: v[keep] for k, v in cloud.items()}
+        log(f"best-measurement selection keeps {keep.mean() * 100:.0f}% ({keep.sum():,} of {n_in:,} points)")
     if cfg.get("preset") == "off":
         save_cloud(cloud, os.path.join(d, "cloud"))
-        write_json(os.path.join(d, "report.json"), {"input": src_stage, "preset": "off"})
-        log("denoise off")
+        write_json(os.path.join(d, "report.json"), {"input": src_stage, "preset": "off", "points_in": n_in,
+                                                    "points": int(len(cloud["xyz"]))})
+        log("denoise smoothing off")
         return
     xyz, disp, mf = denoise(cloud["xyz"], ctx.device, k=cfg["k"], cell=cfg["cell"],
                             support_voxel=cfg.get("support_voxel", 0.01), sigma=cfg["sigma"],
@@ -81,7 +108,8 @@ def run(ctx):
                             iters=cfg["iters"])
     cloud["xyz"] = xyz
     save_cloud(cloud, os.path.join(d, "cloud"))
-    rep = {"input": src_stage, "preset": cfg.get("preset"), "points": int(len(xyz)), "smoothed_fraction": mf,
+    rep = {"input": src_stage, "preset": cfg.get("preset"), "points_in": n_in, "points": int(len(xyz)),
+           "smoothed_fraction": mf,
            "move_median_mm": float(np.median(disp) * 1000), "move_p95_mm": float(np.percentile(disp, 95) * 1000),
            "move_max_mm": float(disp.max() * 1000)}
     write_json(os.path.join(d, "report.json"), rep)

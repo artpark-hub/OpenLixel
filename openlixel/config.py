@@ -19,6 +19,7 @@ STAGES = [
     "export",      # LAS/LAZ output
     "mesh",        # extra: TSDF mesh
     "pano",        # extra: 360 panoramas
+    "splat",       # extra: 3D Gaussian Splatting (gsplat), lidar-initialised
 ]
 
 DEFAULTS = {
@@ -26,7 +27,7 @@ DEFAULTS = {
     "parallel": 3,                  # stages running at once (they share CPU and GPU); 1 = sequential
     "stages": {"ingest": True, "images": True, "slam": True, "mapbuild": True, "dynamic": True,
                "filter": True, "denoise": True, "sfm": False, "colorize": True, "upsample": False, "georef": True, "export": True,
-               "mesh": False, "pano": False},
+               "mesh": False, "pano": False, "splat": False},
     "ingest": {"images": True, "jpeg_quality": 95, "verify_crc": False},
     "images": {
         "auto_mask": True,          # mask scanner body / lens vignette from image statistics
@@ -46,9 +47,9 @@ DEFAULTS = {
         "gpu": True,                # GLIM GPU (VGICP_GPU) modules; False -> CPU modules
         "min_range": 0.5,
         "max_range": 100.0,
-        "downsample": 0.25,         # GLIM preprocessing voxel (m)
+        "downsample": 0.15,         # GLIM preprocessing voxel (m); 0.15 was closer to Lixel Studio than 0.25
         "random_downsample_target": 10000,
-        "voxel_resolution": 0.25,
+        "voxel_resolution": 0.15,
         "loop_max_distance": 100.0, # implicit loop closure search radius (m)
         "loop_min_overlap": 0.2,
         "threads": 16,
@@ -69,12 +70,13 @@ DEFAULTS = {
     },
     # 15 cm planar patches: walls ~3x thinner, edges/corners move ~1 mm. preset "strong" = 25 cm
     # patches (walls ~5 mm, but furniture/clutter starts to move a few mm). preset "off" disables.
-    "denoise": {"preset": "normal", "k": 64, "cell": 0.15, "support_voxel": 0.02, "sigma": 0.08,
+    "denoise": {"select": True, "select_voxel": 0.10, "select_ratio": 1.25, "select_slack": 0.5,
+                "preset": "normal", "k": 64, "cell": 0.15, "support_voxel": 0.02, "sigma": 0.08,
                 "sv_full": 0.04, "sv_none": 0.10, "max_move": 0.03, "iters": 2},
     "sfm": {"every": 4, "matcher": "sequential", "sift_features": 4096, "overlap": 6, "ransac_trials": 1000, "pinhole_width": 1600, "pinhole_fov_deg": 110, "max_correction_m": 0.10,
             "max_correction_deg": 2.0, "container": ""},
     "colorize": {"window": 1.5, "max_dist": 40.0, "max_theta_deg": 85.0, "exposure_balance": True,
-                 "blend_margin": 0.15, "blend_tau": 0.05, "gain_stride": 3,
+                 "blend_margin": 1.0, "blend_tau": 0.4, "gain_stride": 3,
                  "depth_buffer_scale": 8, "occlusion_tol": 0.03, "batch_images": 8},
     "upsample": {"voxel": 0.02, "radius": 0.06, "min_planarity": 0.6, "max_new_ratio": 1.0},
     "georef": {"status": [4], "min_fixes": 10, "max_sigma": 0.10, "min_span_m": 5.0, "max_rms_m": 0.20,
@@ -82,6 +84,12 @@ DEFAULTS = {
     "export": {"format": "las", "voxel": 0.0, "also_voxel": 0.01, "drop_classes": [7],
                "crs_epsg": 0, "name": "map"},
     "mesh": {"voxel": 0.05, "sdf_trunc": 0.15, "every": 2, "min_weight": 3.0, "color": True},
+    "splat": {"every": 2, "width": 1200, "fov_deg": 100.0, "view_yaws_deg": [-40.0, 40.0], "max_theta_deg": 85.0,
+              "holdout": 10, "init_voxel": 0.02, "cap_max": 3_000_000, "iters": 30_000, "sh_degree": 3,
+              "affine_lr": 1e-3, "opacity_reg": 0.01, "scale_reg": 0.01,
+              # standard 3DGS densification beat MCMC on lidar-initialised scenes: MCMC relocation pulls
+              # Gaussians off the lidar surfaces (held-out PSNR fell over training); 10x lower means lr
+              "strategy": "default", "means_lr_scale": 0.1, "init_opacity": 0.1},
     "pano": {"every": 10, "width": 4096, "max_theta_deg": 88.0, "feather_deg": 6.0},
 }
 

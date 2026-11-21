@@ -29,6 +29,7 @@ def main(argv=None):
     r.add_argument("--force", default="", help="comma-separated stages to re-run, or 'all'")
     r.add_argument("--until", help="stop after this stage")
     r.add_argument("--extras", action="store_true", help="also run sfm, mesh, pano (upsample: --only upsample)")
+    r.add_argument("--splat", action="store_true", help="also train a 3D Gaussian splat (needs a CUDA toolkit)")
     r.add_argument("--device", choices=["auto", "cuda", "cpu"])
 
     f = sub.add_parser("fuse", help="merge several processed scans (MAPFUSION)")
@@ -68,6 +69,8 @@ def main(argv=None):
     if a.extras:
         for s in ("sfm", "mesh", "pano"):
             cfg["stages"][s] = True
+    if a.splat:
+        cfg["stages"]["splat"] = True
     if a.device:
         cfg["device"] = a.device
     if not os.path.exists(a.xbin):

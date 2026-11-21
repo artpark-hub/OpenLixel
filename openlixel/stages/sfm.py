@@ -237,3 +237,53 @@ def refine_pose(T_wc, X, uv, params, max_px=4.0):
     T[:3, :3] = cv2.Rodrigues(rv)[0]
     T[:3, 3] = tv.ravel()
     return np.linalg.inv(T), e0, e1
+
+
+class PoseCorrector:
+    """Camera poses for every image: SfM-refined where available, otherwise the trajectory pose
+    with the SfM correction interpolated in time from the neighbouring refined images of the same
+    camera (translation linearly, rotation by slerp, within `max_gap` s). Corrections drift slowly
+    (time sync, extrinsic), so this extends SfM's benefit to the frames it did not process."""
+
+    def __init__(self, ctx, traj, cams, max_gap=2.0):
+        from scipy.spatial.transform import Rotation
+        self.traj, self.cams, self.max_gap = traj, cams, max_gap
+        self.refined, self.per_cam = {}, {}
+        p = os.path.join(ctx.stage_dir("sfm", create=False), "camera_poses.npz")
+        if not (ctx.has("sfm") and os.path.exists(p)):
+            return
+        z = np.load(p, allow_pickle=True)
+        self.refined = dict(zip(z["keys"], z["T_world_cam"]))
+        rows = {}
+        for key, T in self.refined.items():
+            cam, fn = key.split("/", 1)
+            if cam not in cams:
+                continue
+            t = float(fn[:-4])
+            D = T @ np.linalg.inv(self.T_init(cam, t))          # world-frame correction
+            rows.setdefault(cam, []).append((t, Rotation.from_matrix(D[:3, :3]).as_rotvec(), D[:3, 3]))
+        for cam, r in rows.items():
+            r.sort(key=lambda x: x[0])
+            self.per_cam[cam] = (np.array([x[0] for x in r]), Rotation.from_rotvec(np.array([x[1] for x in r])),
+                                 np.array([x[2] for x in r]))
+
+    def T_init(self, cam, t):
+        return self.traj.T_at(t) @ self.cams[cam]["T_imu_cam"]
+
+    def T_world_cam(self, cam, t, key=None):
+        if key is not None and key in self.refined:
+            return self.refined[key]
+        T0 = self.T_init(cam, t)
+        if cam not in self.per_cam:
+            return T0
+        ts, rots, tr = self.per_cam[cam]
+        j = int(np.searchsorted(ts, t))
+        if j == 0 or j == len(ts) or ts[j] - ts[j - 1] > self.max_gap:
+            return T0
+        from scipy.spatial.transform import Slerp
+        a = (t - ts[j - 1]) / (ts[j] - ts[j - 1])
+        R = Slerp([0.0, 1.0], rots[[j - 1, j]])([a]).as_matrix()[0]
+        D = np.eye(4)
+        D[:3, :3] = R
+        D[:3, 3] = (1 - a) * tr[j - 1] + a * tr[j]
+        return D @ T0

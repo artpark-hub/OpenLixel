@@ -52,13 +52,18 @@ def main():
     ap.add_argument("--max-range", type=float, default=30.0)
     a = ap.parse_args()
     import torch
-    scan = Scan(os.path.join(a.work, "01_ingest"))
+    scan = Scan(os.path.join(a.work, "01_ingest")) if os.path.isdir(os.path.join(a.work, "01_ingest", "lidar")) else None
     print(f"{'map':16s} {'planar cells':>12s} {'median thick':>13s} {'mean thick':>11s} {'p90':>8s}")
     # name=PATH: a trajectory file (map built from raw points) or a cloud folder (scored as is)
-    clouds = {k: v for k, v in (kv.split("=", 1) for kv in a.trajs) if os.path.isdir(v)}
-    trajs = {k: load(v) for k, v in (kv.split("=", 1) for kv in a.trajs) if not os.path.isdir(v)}
+    is_cloud = lambda v: os.path.isdir(v) or v.lower().endswith((".las", ".laz"))
+    clouds = {k: v for k, v in (kv.split("=", 1) for kv in a.trajs) if is_cloud(v)}
+    trajs = {k: load(v) for k, v in (kv.split("=", 1) for kv in a.trajs) if not is_cloud(v)}
     for name, folder in clouds.items():
-        xyz = np.load(os.path.join(folder, "xyz.npy"), mmap_mode="r")
+        if os.path.isdir(folder):
+            xyz = np.load(os.path.join(folder, "xyz.npy"), mmap_mode="r")
+        else:
+            from openlixel.util import read_las
+            xyz = read_las(folder)["xyz"]
         sub = np.asarray(xyz[::a.every])
         th, n = thickness(sub, a.cell)
         print(f"{name:16s} {len(th):12d} {np.median(th) * 1000:10.2f} mm {np.average(th, weights=n) * 1000:8.2f} mm "
