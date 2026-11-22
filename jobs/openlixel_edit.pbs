@@ -1,0 +1,14 @@
+#!/bin/bash
+# Apply viewer edits (WORK/edits.json) to a finished run and re-publish; submitted by `openlixel serve --edit`.
+#   qsub -v WORK=/path/work jobs/openlixel_edit.pbs
+#PBS -N ol_edit
+#PBS -l select=1:ncpus=16:ngpus=1:mem=128gb
+#PBS -l walltime=01:00:00
+#PBS -q workq
+#PBS -j oe
+ROOT=${OPENLIXEL_ROOT:-${PBS_O_WORKDIR:-$(pwd)}}
+[ -f "$ROOT/setup/site.env" ] && . "$ROOT/setup/site.env"
+WORK=${WORK:?set WORK}
+export OMP_NUM_THREADS=${NCPUS:-16} NUMBA_CACHE_DIR=$ROOT/.cache/numba TORCH_HOME=$ROOT/.cache/torch
+cd "$ROOT"
+env/bin/python -m openlixel edit "$WORK" > "$WORK/edit.log" 2>&1

@@ -230,20 +230,34 @@ function closePolygon() {
   c.multiplyScalar(1 / poly.length);
   if (polyLine) { polyLine.geometry.dispose(); measures.remove(polyLine); polyLine = null; }
   addLine([...poly, poly[0]]);
+  if (tool === "volume") { requestVolume(poly.map((p) => p.toArray()), c); poly = []; return; }
   addLabel(c, `${area.toFixed(2)} m²`);
   readout(`<b>Area</b> ${area.toFixed(3)} m²<br>plan (horizontal) ${plan.toFixed(3)} m² · perimeter ${per.toFixed(2)} m · ${poly.length} corners`);
   poly = [];
 }
+async function requestVolume(corners, c) {
+  readout(`<b>Volume</b> computing on the full-resolution map…`);
+  try {
+    const r = await fetch("api/volume", { method: "POST", headers: { "Content-Type": "application/json" },
+                                          body: JSON.stringify({ polygon: corners, zrange: clip.on ? [clip.lo.z, clip.hi.z] : null }) });
+    const v = await r.json();
+    if (!r.ok) throw new Error(v.error || r.status);
+    addLabel(c, `fill ${v.fill_m3.toFixed(2)} m³`);
+    readout(`<b>Volume</b> fill ${v.fill_m3.toFixed(3)} m³ · cut ${v.cut_m3.toFixed(3)} m³<br>` +
+            `above/below the plane through the corners${clip.on ? " · heights limited to the clip box" : ""} · plan area ${v.plan_area_m2.toFixed(2)} m² · ` +
+            `${(v.coverage * 100).toFixed(0)}% of ${v.cell_m * 100} cm cells measured (${v.points.toLocaleString()} points)`);
+  } catch (e) { readout(`<b>Volume</b> failed: ${e.message}`); }
+}
 function setTool(t) {
-  if (tool === "area" && poly.length >= 3) closePolygon();
+  if ((tool === "area" || tool === "volume") && poly.length >= 3) closePolygon();
   poly = []; polyPreview();
   tool = tool === t ? null : t;
   pending = null;
-  for (const id of ["t-dist", "t-height", "t-point", "t-area"]) $(id).classList.toggle("on", tool && id === "t-" + tool);
+  for (const id of ["t-dist", "t-height", "t-point", "t-area", "t-vol"]) $(id).classList.toggle("on", tool && id === "t-" + tool);
   renderer.domElement.style.cursor = tool ? "crosshair" : "";
 }
 function onPick(p) {
-  if (tool === "area") { poly.push(p); addMarker(p); polyPreview(); return; }
+  if (tool === "area" || tool === "volume") { poly.push(p); addMarker(p); polyPreview(); return; }
   if (tool === "point") {
     addMarker(p);
     addLabel(p, `z ${p.z.toFixed(3)}`);
@@ -284,7 +298,7 @@ renderer.domElement.addEventListener("pointerup", (e) => {
   else status.textContent = "no surface under the cursor";
 });
 renderer.domElement.addEventListener("dblclick", (e) => {
-  if (tool === "area") { closePolygon(); return; }
+  if (tool === "area" || tool === "volume") { closePolygon(); return; }
   const p = pick(e);
   if (!p) return;
   const off = camera.position.clone().sub(controls.target);
@@ -293,7 +307,7 @@ renderer.domElement.addEventListener("dblclick", (e) => {
 });
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { pending = null; poly = []; setTool(null); }
-  if (e.key === "Enter" && tool === "area") closePolygon();
+  if (e.key === "Enter" && (tool === "area" || tool === "volume")) closePolygon();
   if (e.key === "f") fit();
   if (e.key === "t") fit(true);
 });
@@ -337,6 +351,70 @@ $("k-plan").onclick = () => {
   fit(true);
 };
 
+// ---------------------------------------------------------------- editing (when served by `openlixel serve --edit`)
+let edits = [];
+const editBoxes = new THREE.Group();
+scene.add(editBoxes);
+const EDIT_COL = { delete: 0xff5a5a, keep: 0x5ad17a, classify: 0x5aa8ff };
+function drawEdits() {
+  for (const c of [...editBoxes.children]) { c.geometry.dispose(); editBoxes.remove(c); }
+  edits.forEach((e) => {
+    const b = new THREE.Box3(new THREE.Vector3(...e.box[0]), new THREE.Vector3(...e.box[1]));
+    editBoxes.add(new THREE.Box3Helper(b, EDIT_COL[e.op]));
+  });
+  $("e-list").innerHTML = edits.length ? edits.map((e, i) =>
+    `<div class="row"><span>${i + 1}. ${e.op}${e.op === "classify" ? " → class " + e.class : ""} ` +
+    `(${(e.box[1][0] - e.box[0][0]).toFixed(1)}×${(e.box[1][1] - e.box[0][1]).toFixed(1)}×${(e.box[1][2] - e.box[0][2]).toFixed(1)} m)</span>` +
+    `<button data-i="${i}" class="e-rm">×</button></div>`).join("") : "no edits";
+  document.querySelectorAll(".e-rm").forEach((b) => b.onclick = () => { edits.splice(+b.dataset.i, 1); drawEdits(); });
+}
+function addEdit(op) {
+  if (!clip.on) { $("e-status").textContent = "turn on the clip box and size it around the region first"; return; }
+  const e = { op, box: [clip.lo.toArray().map((v) => +v.toFixed(3)), clip.hi.toArray().map((v) => +v.toFixed(3))],
+              layers: ["points", "splat", "mesh"] };
+  if (op === "classify") e.class = +$("e-cls").value;
+  edits.push(e);
+  drawEdits();
+  $("e-status").textContent = `${edits.length} edit(s) not applied yet`;
+}
+let pollTimer = null;
+async function pollJob() {
+  const s = await (await fetch("api/status")).json();
+  $("e-status").textContent = `cluster job ${s.job || ""}: ${s.state}` + (s.log && s.log.length ? ` · ${s.log[s.log.length - 1].slice(0, 90)}` : "");
+  if (s.state === "done") { clearInterval(pollTimer); $("e-status").textContent += " · reloading…"; setTimeout(() => location.reload(), 2500); }
+  if (s.state === "failed") clearInterval(pollTimer);
+}
+async function applyEdits() {
+  try {
+    let r = await fetch("api/edits", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ edits }) });
+    if (!r.ok) throw new Error((await r.json()).error);
+    r = await fetch("api/apply", { method: "POST" });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    $("e-status").textContent = `submitted ${j.job}`;
+    clearInterval(pollTimer);
+    pollTimer = setInterval(pollJob, 4000);
+  } catch (e) { $("e-status").textContent = "failed: " + e.message; }
+}
+$("e-del").onclick = () => addEdit("delete");
+$("e-keep").onclick = () => addEdit("keep");
+$("e-classify").onclick = () => addEdit("classify");
+$("e-apply").onclick = applyEdits;
+async function connectServer() {
+  try {
+    const r = await fetch("api/info", { cache: "no-store" });
+    if (!r.ok) return;
+    const info = await r.json();
+    if (info.volume) $("t-vol").style.display = "";
+    if (info.edit) {
+      $("sec-edit").style.display = "";
+      edits = info.edits || [];
+      drawEdits();
+      if (info.job && (info.job.state === "queued" || info.job.state === "running")) pollTimer = setInterval(pollJob, 4000);
+    }
+  } catch (e) { /* static hosting: view-only */ }
+}
+
 // ---------------------------------------------------------------- UI wiring
 function fmtCount(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : String(n); }
 
@@ -347,6 +425,7 @@ $("t-dist").onclick = () => setTool("dist");
 $("t-height").onclick = () => setTool("height");
 $("t-point").onclick = () => setTool("point");
 $("t-area").onclick = () => setTool("area");
+$("t-vol").onclick = () => setTool("volume");
 $("t-clear").onclick = clearMeasures;
 $("v-fit").onclick = () => fit();
 $("v-top").onclick = () => fit(true);
@@ -418,6 +497,7 @@ async function main() {
     }
   }
   fit(q.get("view") === "top");
+  connectServer();
   if (q.has("color")) { $("c-mode").value = q.get("color"); pointMat.uniforms.uMode.value = +q.get("color"); }
   const cam = (q.get("cam") || "").split(",").map(Number);
   if (cam.length === 6 && cam.every(Number.isFinite)) {

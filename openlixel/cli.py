@@ -6,7 +6,8 @@
     python -m openlixel info SCAN.xbin
     python -m openlixel report WORKDIR
     python -m openlixel publish WORKDIR        web viewer + 3D Tiles + SPZ + USD from WORKDIR/output
-    python -m openlixel serve DIR [--port 8000]  serve a published web folder
+    python -m openlixel serve WORKDIR [--port 8000] [--edit]   viewer + volume API (+ edits applied on the cluster)
+    python -m openlixel edit WORKDIR             apply WORKDIR/edits.json to the outputs and re-publish
     python -m openlixel spz SPLAT.ply [-o out.spz]
     python -m openlixel georef WORKDIR --points gcp.csv --epsg 32643   georeference from control points
     python -m openlixel stages
@@ -52,10 +53,19 @@ def main(argv=None):
     pb.add_argument("--config")
     pb.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
 
-    sv = sub.add_parser("serve", help="serve a published web folder over HTTP")
-    sv.add_argument("dir")
+    sv = sub.add_parser("serve", help="serve the web viewer (+ volume API, + editing with --edit)")
+    sv.add_argument("dir", help="WORKDIR, WORKDIR/output or WORKDIR/output/web")
     sv.add_argument("--port", type=int, default=8000)
     sv.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to share on the network")
+    sv.add_argument("--edit", action="store_true", help="allow viewers to save edits and apply them")
+    sv.add_argument("--pbs", choices=["auto", "yes", "no"], default="auto", help="apply edits via qsub GPU jobs")
+
+    ed = sub.add_parser("edit", help="apply WORKDIR/edits.json (viewer edits) and re-publish")
+    ed.add_argument("work")
+    ed.add_argument("--edits", help="edits JSON (default WORKDIR/edits.json)")
+    ed.add_argument("--no-publish", action="store_true")
+    ed.add_argument("--config")
+    ed.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
 
     gr = sub.add_parser("georef", help="georeference a finished run from surveyed control points")
     gr.add_argument("work")
@@ -99,20 +109,8 @@ def main(argv=None):
         return 0
 
     if a.cmd == "serve":
-        import functools
-        import http.server
-        import mimetypes
-        mimetypes.add_type("text/javascript", ".js")
-        mimetypes.add_type("application/octet-stream", ".spz")
-        mimetypes.add_type("application/octet-stream", ".pnts")
-        d = os.path.join(a.dir, "web") if os.path.exists(os.path.join(a.dir, "web", "index.html")) else a.dir
-        h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=d)
-        srv = http.server.ThreadingHTTPServer((a.host, a.port), h)
-        print(f"serving {os.path.abspath(d)} at http://{a.host}:{a.port}/  (Ctrl-C to stop)")
-        try:
-            srv.serve_forever()
-        except KeyboardInterrupt:
-            pass
+        from .server import serve
+        serve(a.dir, a.host, a.port, a.edit, a.pbs)
         return 0
 
     if a.cmd == "spz":
@@ -121,6 +119,11 @@ def main(argv=None):
         return 0
 
     cfg = load_config(a.config, a.set)
+
+    if a.cmd == "edit":
+        from .edit import run_edit
+        print(json.dumps(run_edit(a.work, cfg, a.edits, publish=not a.no_publish), indent=1))
+        return 0
 
     if a.cmd == "georef":
         from .stages import georef as G

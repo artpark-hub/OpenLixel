@@ -112,3 +112,23 @@ def test_usd_roundtrip(tmp_path):
     assert len(sp.GetPositionsAttr().Get()) == 100
     sh = UsdVol.ParticleFieldSphericalHarmonicsAttributeAPI(sp.GetPrim()).GetRadianceSphericalHarmonicsCoefficientsAttr().Get()
     assert len(sh) == 100 * 16
+
+
+def test_volume_of_known_block(tmp_path):
+    from openlixel.edit import volume
+    from openlixel.util import write_las
+    g = np.mgrid[-3:3:0.01, -3:3:0.01].reshape(2, -1).T
+    floor = np.c_[g, np.zeros(len(g))]
+    top = g[(np.abs(g) <= 1).all(1)]                                  # 2 x 2 m block, 1 m high
+    block = np.c_[top, np.ones(len(top))]
+    ceiling = np.c_[g, np.full(len(g), 3.0)]
+    xyz = np.r_[floor, block, ceiling]
+    out = tmp_path / "output"; out.mkdir()
+    n = len(xyz)
+    write_las(str(out / "map.las"), {"xyz": xyz, "intensity": np.zeros(n, np.uint16), "time": np.zeros(n),
+                                     "rgb": np.zeros((n, 3), np.uint8), "cls": np.ones(n, np.uint8)})
+    json.dump({"files": {"map": str(out / "map.las")}}, open(out / "summary.json", "w"))
+    poly = [[-2, -2, 0], [2, -2, 0], [2, 2, 0], [-2, 2, 0]]
+    v = volume(str(tmp_path), poly, zrange=[-0.5, 2.0])               # clip box keeps the ceiling out
+    assert abs(v["fill_m3"] - 4.0) < 0.15 and v["cut_m3"] < 0.01 and v["coverage"] > 0.95
+    assert volume(str(tmp_path), poly)["fill_m3"] > 40                 # without it: up to the ceiling

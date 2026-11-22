@@ -292,7 +292,20 @@ turns `output/` into shareable files:
 height or class. Shows the Gaussian splat ([Spark](https://sparkjs.dev)), mesh and scan
 path. Measures distance, height difference, area (surface and plan) and point coordinates
 (in EPSG coordinates when georeferenced). A **clip box** cuts sections, and *Floor-plan
-slice* shows a 1.0–1.6 m cut from above. *Copy link* saves the current view and layers in the URL. All libraries are
+slice* shows a 1.0–1.6 m cut from above. *Copy link* saves the current view and layers in the URL.
+
+**Served from the cluster** (`openlixel serve WORK [--edit]`), the viewer also talks to the
+data:
+* **Volume:** draw a polygon. The server measures fill and cut against the plane through
+  its corners, on the full-resolution map, in under a second. Clip-box heights keep ceilings
+  out indoors.
+* **Edits** (`--edit`): use the clip box to *delete*, *keep only* or *re-classify* a region.
+  *Save & apply on cluster* submits a GPU job that applies the edits to the full-resolution
+  LAS, E57, splat and mesh, then re-publishes the viewer. That takes about 30 s for a 12 M
+  point scan. Originals stay in `output/original/`, so edits can be changed or undone and
+  re-applied. `openlixel edit WORK` applies `WORK/edits.json` from the command line.
+
+A copy of `output/web` hosted anywhere else stays a read-only viewer. All libraries are
 vendored, so the folder works offline and on intranets. Publishing the 395 m hall (27.7 M
 points → 1,718 tiles, splat, mesh, USD) takes about 1.5 min on CPU.
 
@@ -332,8 +345,8 @@ imports PLY and SPZ, so OpenLixel writes those instead.
 * **Splat sharpness** trails XGRIDS (see above). We train at about half the camera's native
   resolution, with a third of the Gaussians and 6 minutes of training.
 * **Ground classification** depends on the lidar seeing the floor (weak in small rooms).
-* **Not implemented:** a desktop editing GUI (cropping and classifying edits saved back to the
-  map), volume tools, and the native LCC format (see above). For editing, use CloudCompare (point
+* **Not implemented:** free-form (lasso) selection for edits, which are box-based today, and the
+  native LCC format (see above). For editing, use CloudCompare (point
   clouds) and SuperSplat (splats); both open our outputs directly.
 * **Large web meshes** are decimated to 1.2 M triangles for the browser
   (`publish.web_mesh_faces`); USD and `mesh.ply` keep the full mesh.
@@ -353,6 +366,8 @@ env/bin/python -m openlixel info scan.xbin                                      
 env/bin/python -m openlixel report work                                         # (re)write work/output/report.html
 env/bin/python -m openlixel publish work                                        # (re)build web viewer, 3D Tiles, SPZ, USD
 env/bin/python -m openlixel serve work --host 0.0.0.0                           # share the viewer on your network
+env/bin/python -m openlixel serve work --edit                                   # + volume and edits applied by GPU jobs
+env/bin/python -m openlixel edit work                                           # apply work/edits.json, re-publish
 env/bin/python -m openlixel spz splat.ply                                       # convert any 3DGS .ply to .spz
 env/bin/python -m openlixel georef work --points gcp.csv --epsg 32643           # georeference from control points
 jobs/submit_batch.sh /data/work a/scan.xbin b/scan.xbin -- --extras --splat     # many scans at once (PBS)

@@ -85,6 +85,7 @@
     <div class="btns">
       <button id="t-dist">Distance</button><button id="t-height">Height</button>
       <button id="t-point">Point</button><button id="t-area">Area</button>
+      <button id="t-vol" style="display:none; grid-column: span 2">Volume (full-resolution, on the server)</button>
       <button id="t-clear" style="grid-column: span 2">Clear measurements</button>
     </div>
   </section>
@@ -101,6 +102,18 @@
       <div class="btns"><button id="k-plan">Floor-plan slice</button><button id="k-reset">Reset</button></div>
       <p class="meta" id="k-info" style="margin:6px 0 0"></p>
     </div>
+  </section>
+  <section id="sec-edit" style="display:none">
+    <h2>Edit · applied on the cluster</h2>
+    <p class="meta" style="margin:0 0 6px">Uses the clip box. Applied to the full-resolution map, splat and mesh; originals are kept.</p>
+    <div class="btns"><button id="e-del">Delete inside box</button><button id="e-keep">Keep only box</button></div>
+    <div class="row"><select id="e-cls">
+      <option value="1">1 unclassified</option><option value="2">2 ground</option><option value="5">5 vegetation</option>
+      <option value="6">6 building</option><option value="7">7 noise</option></select>
+      <button id="e-classify">Set class in box</button></div>
+    <div id="e-list" class="meta"></div>
+    <button id="e-apply" style="width:100%; margin-top:6px">Save &amp; apply on cluster</button>
+    <p class="meta" id="e-status" style="margin:6px 0 0"></p>
   </section>
   <section>
     <h2>View</h2>
