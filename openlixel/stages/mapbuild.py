@@ -16,7 +16,14 @@ def trajectory_for(ctx, which=None):
         if not p:
             raise RuntimeError("no on-board poses in this scan")
         return Trajectory.load_csv(p)
-    return Trajectory.load_tum(os.path.join(ctx.stage_dir("slam", create=False), "trajectory.tum"))
+    base = os.path.join(ctx.stage_dir("slam", create=False), "trajectory.tum")
+    if which == "imu":                     # IMU-rate (~200 Hz) refinement of the optimised trajectory
+        p = os.path.join(ctx.stage_dir("slam", create=False), "trajectory_imu.tum")
+        if not os.path.exists(p) or os.path.getmtime(p) < os.path.getmtime(base):
+            from ..imu_densify import densify
+            densify(Trajectory.load_tum(base), ctx.scan().imu()).save_tum(p)
+        return Trajectory.load_tum(p)
+    return Trajectory.load_tum(base)
 
 
 def deskew(scan, traj, device, min_range=0.5, max_range=120.0, every=1, batch=8_000_000):

@@ -61,7 +61,10 @@ DEFAULTS = {
         "ba_params": {},
     },
     "mapbuild": {"min_range": 0.5, "max_range": 120.0, "every": 1, "voxel": 0.0,
-                 "trajectory": "slam"},   # slam | onboard
+                 # imu: the optimised trajectory refined to the IMU rate (~200 Hz) by gyro integration
+                 # (openlixel/imu_densify.py); raw-map walls 12.9 -> 10.4 mm, the same as Studio's 200 Hz
+                 # trajectory. slam: 10 Hz optimised poses only. onboard: the K1's own trajectory.
+                 "trajectory": "imu"},
     "dynamic": {"resolution": 0.1, "d_s": 0.2, "d_p": 2, "every": 1, "max_range": 60.0,
                 "threads": 0},                       # 0 = all available cores
     "filter": {

@@ -132,6 +132,43 @@ def solve_gains(obs_img, obs_pt, obs_lum, n_img, iters=30):
     return np.clip(np.exp(lg), 0.5, 2.0)
 
 
+def solve_gains_vig(obs_img, obs_pt, obs_lum, obs_cam, obs_bin, n_img, n_cam, n_bin, iters=40):
+    """log L = log g_img + log A_pt + log V_cam(theta bin); V = 1 at the centre bin."""
+    lg = np.zeros(n_img)
+    lv = np.zeros((n_cam, n_bin))
+    y = np.log(np.clip(obs_lum, 2, 255))
+    up, inv_p = np.unique(obs_pt, return_inverse=True)
+    cb = obs_cam * n_bin + obs_bin
+    for _ in range(iters):
+        la = np.bincount(inv_p, y - lg[obs_img] - lv.ravel()[cb]) / np.maximum(np.bincount(inv_p), 1)
+        r = y - la[inv_p] - lv.ravel()[cb]
+        cnt = np.bincount(obs_img, minlength=n_img)
+        lg = np.where(cnt > 50, np.bincount(obs_img, r, minlength=n_img) / np.maximum(cnt, 1), 0.0)
+        lg -= lg[cnt > 50].mean() if (cnt > 50).any() else 0
+        r = y - la[inv_p] - lg[obs_img]
+        c2 = np.bincount(cb, minlength=n_cam * n_bin)
+        lv = np.where(c2 > 200, np.bincount(cb, r, minlength=n_cam * n_bin) / np.maximum(c2, 1), np.nan).reshape(n_cam, n_bin)
+        for c in range(n_cam):                         # fill empty bins, centre bin = 1
+            row = lv[c]
+            okb = np.isfinite(row)
+            row[~okb] = np.interp(np.nonzero(~okb)[0], np.nonzero(okb)[0], row[okb]) if okb.any() else 0
+            lv[c] = row - row[0]
+    return np.clip(np.exp(lg), 0.5, 2.0), lv
+
+
+def theta_maps(cams, dev, step=4):
+    """Per camera: angle from the optical axis (rad) on a grid of every `step`-th pixel."""
+    import torch
+    from ..calib import kb4_unproject
+    out = {}
+    for name, c in cams.items():
+        W, H = c["width"], c["height"]
+        uu, vv = np.meshgrid(np.arange(0, W, step) + step / 2 - 0.5, np.arange(0, H, step) + step / 2 - 0.5)
+        r = kb4_unproject(c["K"].tolist(), c["D"].tolist(), uu.ravel(), vv.ravel())
+        out[name] = torch.as_tensor(np.arccos(np.clip(r[:, 2], -1, 1)).reshape(uu.shape), device=dev).float()
+    return out
+
+
 def run(ctx):
     import torch
     cfg = ctx.cfg["colorize"]
@@ -187,13 +224,20 @@ def run(ctx):
     # ---- pass B: exposure gains from every `gain_stride`-th image (exposure varies smoothly),
     # interpolated in time for the others
     gains = np.ones(len(jobs))
+    vig_on = bool(cfg.get("vignetting", False))
+    cam_names = sorted({j[0] for j in jobs})
+    vig_poly = {c: np.zeros(3) for c in cam_names}       # log V(theta) = a th^2 + b th^4 + c th^6
+    if vig_on:
+        thm = theta_maps({c: proj.cams[c] for c in cam_names}, dev)
+        nb = int(cfg.get("vig_bins", 12))
+        tmax = np.radians(cfg["max_theta_deg"])
     if cfg["exposure_balance"]:
         stride = max(1, int(cfg.get("gain_stride", 3)))
         sel = list(range(0, len(jobs), stride))
         rng = np.random.default_rng(0)
         sub = torch.zeros(N, dtype=torch.bool, device=dev)
         sub[torch.as_tensor(rng.choice(N, min(N, 3_000_000), replace=False), device=dev)] = True
-        oi, op, ol = [], [], []
+        oi, op, ol, oc, ob = [], [], [], [], []
         for k, c, t, f, img in images_iter([jobs[i] for i in sel]):
             r = cached(sel[k])
             if r is None:
@@ -203,8 +247,23 @@ def run(ctx):
             px = img[:, vi[s_], ui[s_]].float()
             lum = (0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2])
             oi.append(np.full(int(s_.sum()), k)); op.append(idx[s_].cpu().numpy()); ol.append(lum.cpu().numpy())
-        if oi:
+            if vig_on:
+                th = thm[c][vi[s_] // 4, ui[s_] // 4]
+                ob.append((th / tmax * nb).long().clamp(0, nb - 1).cpu().numpy())
+                oc.append(np.full(int(s_.sum()), cam_names.index(c)))
+        if oi and vig_on:
+            g_sub, lv = solve_gains_vig(np.concatenate(oi), np.concatenate(op), np.concatenate(ol), np.concatenate(oc),
+                                        np.concatenate(ob), len(sel), len(cam_names), nb)
+            centers = (np.arange(nb) + 0.5) / nb * tmax
+            for ci, cn in enumerate(cam_names):
+                Ab = np.stack([centers ** 2, centers ** 4, centers ** 6], 1)
+                vig_poly[cn] = np.linalg.lstsq(Ab, lv[ci] - lv[ci][0], rcond=None)[0]
+                log(f"vignetting {cn}: V(30/60/80 deg) = " + " / ".join(
+                    f"{np.exp(np.polyval([vig_poly[cn][2], 0, vig_poly[cn][1], 0, vig_poly[cn][0], 0, 0], np.radians(a))):.2f}"
+                    for a in (30, 60, 80)))
+        elif oi:
             g_sub = solve_gains(np.concatenate(oi), np.concatenate(op), np.concatenate(ol), len(sel))
+        if oi:
             lg_sub = np.log(g_sub)
             for cam in {j[0] for j in jobs}:
                 ks = [n for n, i in enumerate(sel) if jobs[i][0] == cam]
@@ -231,6 +290,11 @@ def run(ctx):
         idx, rel, ui, vi = idx[use], rel[use], ui[use], vi[use]
         w = torch.exp(-rel / tau)
         px = img[:, vi, ui].float().T / float(gains[k])
+        if vig_on:
+            th = thm[c][vi // 4, ui // 4]
+            a_, b_, c_ = (float(x) for x in vig_poly[c])
+            t2 = th * th
+            px = px / torch.exp(t2 * (a_ + t2 * (b_ + t2 * c_))).unsqueeze(1)
         acc.index_add_(0, idx, px * w.unsqueeze(1))
         wsum.index_add_(0, idx, w)
         if k % 200 == 0:
@@ -249,6 +313,7 @@ def run(ctx):
     cloud["colored"] = colored
     save_cloud(cloud, os.path.join(d, "cloud"))
     rep = {"input": src_stage, "points": N, "colored_fraction": float(colored.mean()),
-           "images": len(jobs), "gain_min": float(gains.min()), "gain_max": float(gains.max())}
+           "images": len(jobs), "gain_min": float(gains.min()), "gain_max": float(gains.max()),
+           "vignetting": {c: v.tolist() for c, v in vig_poly.items()} if vig_on else None}
     write_json(os.path.join(d, "report.json"), rep)
     log(f"coloured {colored.mean() * 100:.1f}% of points")

@@ -55,13 +55,16 @@ def main():
     ap.add_argument("--ref-name", default="reference")
     ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--out", default="")
+    ap.add_argument("--radial", action="store_true",
+                    help="fit the photo's gain as a + b*theta^2 (removes lens vignetting from the score, for every map)")
+    ap.add_argument("--traj", default="", help="camera trajectory (default WORK/03_slam/trajectory.tum)")
     a = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     sd = [d for d in sorted(os.listdir(a.work)) if d.endswith("_" + a.stage)][0]
     cloud = load_cloud(os.path.join(a.work, sd, "cloud"), fields={"xyz", "rgb", "colored"})
     keep = cloud["colored"].astype(bool) if "colored" in cloud else np.ones(len(cloud["xyz"]), bool)
     maps = {"openlixel": (torch.as_tensor(cloud["xyz"][keep], device=dev), torch.as_tensor(cloud["rgb"][keep], device=dev))}
-    traj = Trajectory.load_tum(os.path.join(a.work, "03_slam", "trajectory.tum"))
+    traj = Trajectory.load_tum(a.traj or os.path.join(a.work, "03_slam", "trajectory.tum"))
     if a.ref:
         r = read_las(a.ref)
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -86,6 +89,8 @@ def main():
     views = [views[i] for i in np.linspace(0, len(views) - 1, min(a.n, len(views))).astype(int)]
     mdir = [d for d in os.listdir(a.work) if d.endswith("_images")]
     errs = {k: [] for k in maps}
+    from openlixel.calib import kb4_unproject
+    thmap = {}
     for vi, (cname, t, f) in enumerate(views):
         cam = cams[cname]
         T_cw = np.linalg.inv(traj.T_at(float(t)) @ cam["T_imu_cam"])
@@ -110,8 +115,19 @@ def main():
         tiles = [photo]
         for k, (img, _) in rend.items():
             pv, iv = P[valid], img[valid]
-            g = (pv * iv).sum() / (iv * iv).sum().clamp_min(1)     # global gain (exposure)
-            errs[k].append(float((pv - iv * g).abs().mean()))
+            if a.radial:
+                if cname not in thmap:
+                    Hs, Ws = P.shape[:2]
+                    uu, vv = np.meshgrid((np.arange(Ws) + 0.5) * SCALE - 0.5, (np.arange(Hs) + 0.5) * SCALE - 0.5)
+                    rays = kb4_unproject(cam["K"].tolist(), cam["D"].tolist(), uu.ravel(), vv.ravel())
+                    thmap[cname] = torch.as_tensor(np.arccos(np.clip(rays[:, 2], -1, 1)).reshape(Hs, Ws), device=dev).float()
+                t2 = (thmap[cname][valid] ** 2).unsqueeze(1).expand_as(iv)
+                A = torch.stack([iv.reshape(-1), (iv * t2).reshape(-1)], 1)
+                sol = torch.linalg.lstsq(A, pv.reshape(-1, 1)).solution
+                errs[k].append(float((pv.reshape(-1) - (A @ sol).squeeze(1)).abs().mean()))
+            else:
+                g = (pv * iv).sum() / (iv * iv).sum().clamp_min(1)     # global gain (exposure)
+                errs[k].append(float((pv - iv * g).abs().mean()))
             tiles.append(img.clamp(0, 255).byte().cpu().numpy())
         if a.out and vi < 6:
             os.makedirs(a.out, exist_ok=True)

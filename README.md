@@ -123,13 +123,18 @@ and comparing with the photos (`tools/render_compare.py`).
 
 | Measure | OpenLixel | Lixel Studio | K1 on-board |
 |---|---|---|---|
-| Trajectory difference from Studio (RMSE) | 5.3 mm | — | 4.6 mm |
-| Map agreement with Studio (median NN) | **6.8 mm** | — | 8.4 mm |
+| Trajectory difference from Studio (RMSE) | 5.2 mm | — | 4.6 mm |
+| Map agreement with Studio (median NN) | **6.6 mm** | — | 8.4 mm |
 | Coverage of Studio's points (< 5 cm) | 99.3 % | — | 99.7 % |
-| Floor noise (std per 1 m tile) | **4.35 mm** | 4.57 mm | 11.9 mm |
-| Wall thickness (median / weighted) | 3.0 / 6.5 mm | **0.9 / 4.7 mm** | 10.2 / 11.7 mm |
-| Fit to a CAD model of a lab robot (median / < 1 cm) | 6.3 mm / 62.4 % | **5.8 mm / 63.0 %** | 7.4 mm / 57.7 % |
+| Floor noise (std per 1 m tile) | **3.86 mm** | 4.57 mm | 11.9 mm |
+| Wall thickness (median / weighted) | 2.0 / 6.0 mm | **0.9 / 4.6 mm** | 10.2 / 11.7 mm |
+| Fit to a CAD model of a lab robot (median / < 1 cm) | 6.5 mm / 60.8 % | **5.8 mm / 63.0 %** | 7.4 mm / 57.7 % |
 | Colour error vs photos (0–255) | 23.5 | **22.6** | – |
+
+The biggest single step was trajectory *rate*: SLAM gives one pose per 100 ms sweep, and
+interpolating between them misses a median 0.12° of hand motion. Integrating the IMU's gyro
+between the optimised poses (`imu_densify.py`, 200 Hz) makes raw maps exactly as crisp as maps
+built with Studio's own 200 Hz trajectory (wall thickness 10.4 mm for both, 12.9 mm before).
 
 Our floor is flatter than Studio's, our map agrees with Studio's better than the scanner's
 own map does, the trajectory is as close to Studio's as the on-board one, and the CAD fit is
@@ -171,10 +176,11 @@ structure (SSIM) and PSNR, but is smoother. Reproduce with `tools/splat_compare.
 * **Not the cause:** training on the scored views as well (LPIPS 0.285 → 0.284). So the gap
   isn't XGRIDS having seen those photos.
 
-Sharpness is measured on the render alone, so ours genuinely holds less fine detail. That's
-typical of photos that disagree slightly *within* a frame. The likely causes are rolling
-shutter (the camera moves while the sensor reads out) and lens-calibration error. Modelling
-those is the next step (see the roadmap).
+Sharpness is measured on the render alone, so ours genuinely holds less fine detail. Rolling
+shutter and lens calibration are ruled out too: our blur doesn't grow with how fast the
+scanner turns or toward the lens edge, and XGRIDS' splat shows exactly the same pattern, just
+~2× sharper everywhere (`dev`-style diagnostic over 431 views). The gap is in the training
+method itself.
 
 ### Trajectory accuracy vs Lixel Studio
 
@@ -364,19 +370,18 @@ imports PLY and SPZ, so OpenLixel writes those instead.
 
 ## Limitations and roadmap
 
-* **Trajectory:** a joint lidar bundle adjustment (plane adjustment over all frames, on the
-  GPU) brought our trajectory to 5.3 mm from Studio's (GLIM alone: 6.8 mm; on-board: 4.6 mm).
-  Mapping the same raw points, walls are still slightly thicker with our poses (13.2 mm) than
-  with Studio's (11.9 mm); stronger BA settings did not change this, so the rest is likely
-  intra-sweep motion or lidar intrinsic calibration.
-* **Surface thickness:** Studio still has thinner walls (4.7 vs 6.5 mm weighted). Edge-aware
+* **Surface thickness:** raw maps now match Studio's (IMU-rate trajectory). After
+  post-processing, Studio's walls are still thinner (4.6 vs 6.0 mm weighted), so the remaining
+  gap is in denoising, not the trajectory.
+* **Colour** is ~6 % behind Studio on held-out photos. Lens vignetting (measured: 88–90 % at
+  80° off-axis, `--set colorize.vignetting=true`) and the trajectory rate each explain under 1 %. Edge-aware
   smoothing (`--set denoise.preset=sharp`) gets to 5.4 mm and a 3.9 mm floor, at a small cost
   in shape fidelity, so it is optional.
 * **Georeferencing** is verified only on synthetic RTK fixes and synthetic control points;
   none of the test scans had GNSS.
 * **Splat sharpness** trails XGRIDS (LPIPS 0.285 vs 0.223). Resolution, Gaussian count,
-  training length and learning-rate changes are ruled out (see above). Next: rolling-shutter
-  and lens-calibration modelling during training.
+  training length, learning rates, rolling shutter and lens calibration are ruled out (see
+  above); the remaining difference is in the training method.
 * **Viewer:** the clip box cuts splats too, but edits aren't previewed on splats before they
   are applied. Not yet tried on phones or on scans much larger than 400 m.
 * **Edits** are tested on local-coordinate runs. Georeferenced runs and E57 use the same code
