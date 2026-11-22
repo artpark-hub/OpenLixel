@@ -71,6 +71,7 @@
     <div class="row" id="row-pc"><label><input type="checkbox" id="l-pc" checked> Point cloud</label><span class="meta" id="m-pc"></span></div>
     <div class="row" id="row-splat"><label><input type="checkbox" id="l-splat"> Gaussian splat</label><span class="meta" id="m-splat"></span></div>
     <div class="row" id="row-mesh"><label><input type="checkbox" id="l-mesh"> Mesh</label><span class="meta" id="m-mesh"></span></div>
+    <div class="row" id="row-pano"><label><input type="checkbox" id="l-pano" checked> 360° photos</label><span class="meta" id="m-pano"></span></div>
     <div class="row" id="row-traj"><label><input type="checkbox" id="l-traj" checked> Scan path</label><span class="meta" id="m-traj"></span></div>
   </section>
   <section id="sec-pc">
@@ -105,12 +106,13 @@
   </section>
   <section id="sec-edit" style="display:none">
     <h2>Edit · applied on the cluster</h2>
-    <p class="meta" style="margin:0 0 6px">Uses the clip box. Applied to the full-resolution map, splat and mesh; originals are kept.</p>
-    <div class="btns"><button id="e-del">Delete inside box</button><button id="e-keep">Keep only box</button></div>
+    <div class="row"><span>Region</span><select id="e-region"><option value="box">clip box</option><option value="poly">last Area polygon</option></select></div>
+    <p class="meta" style="margin:0 0 6px">A polygon is extruded vertically (limited to the clip-box heights when the box is on). Applied to the full-resolution map, splat and mesh; originals are kept.</p>
+    <div class="btns"><button id="e-del">Delete inside</button><button id="e-keep">Keep only inside</button></div>
     <div class="row"><select id="e-cls">
       <option value="1">1 unclassified</option><option value="2">2 ground</option><option value="5">5 vegetation</option>
       <option value="6">6 building</option><option value="7">7 noise</option></select>
-      <button id="e-classify">Set class in box</button></div>
+      <button id="e-classify">Set class inside</button></div>
     <div id="e-list" class="meta"></div>
     <button id="e-apply" style="width:100%; margin-top:6px">Save &amp; apply on cluster</button>
     <p class="meta" id="e-status" style="margin:6px 0 0"></p>
@@ -123,6 +125,10 @@
   </section>
 </div>
 <div id="readout" class="panel"></div>
+<div id="panobar" class="panel" style="display:none; position:fixed; left:50%; transform:translateX(-50%); bottom:52px; padding:6px; gap:6px">
+  <button id="p-prev">◀ Previous</button><span id="p-info" class="meta" style="padding:0 8px; align-self:center"></span>
+  <button id="p-next">Next ▶</button><button id="p-exit">Exit 360° view</button>
+</div>
 <div id="status" class="panel">starting…</div>
 <script>
   // surface start-up failures (old browser, no WebGL2, file:// access) instead of a silent page

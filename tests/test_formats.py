@@ -132,3 +132,15 @@ def test_volume_of_known_block(tmp_path):
     v = volume(str(tmp_path), poly, zrange=[-0.5, 2.0])               # clip box keeps the ceiling out
     assert abs(v["fill_m3"] - 4.0) < 0.15 and v["cut_m3"] < 0.01 and v["coverage"] > 0.95
     assert volume(str(tmp_path), poly)["fill_m3"] > 40                 # without it: up to the ceiling
+
+
+def test_polygon_and_box_edit_masks():
+    from openlixel.edit import edit_masks
+    import torch
+    g = np.mgrid[0:10:0.1, 0:10:0.1, 0:3:0.5].reshape(3, -1).T
+    tri = [[0, 0], [10, 0], [0, 10]]                                   # lower-left half of the square
+    keep, _ = edit_masks(g, [{"op": "delete", "polygon": tri, "zrange": [0, 1.2]}], "points", torch.device("cpu"))
+    inside = (g[:, 0] + g[:, 1] < 10) & (g[:, 2] <= 1.2)
+    assert (~keep == inside).mean() > 0.995                            # boundary points may go either way
+    keep, cls = edit_masks(g, [{"op": "classify", "class": 6, "box": [[0, 0, 0], [5, 5, 3]]}], "points", torch.device("cpu"))
+    assert keep.all() and (cls == 6).sum() == ((g[:, :2] <= 5).all(1)).sum()

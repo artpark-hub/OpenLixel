@@ -1,0 +1,22 @@
+name: tests
+# Format, georeferencing, editing and volume tests (no GPU or scan data needed).
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install test dependencies (CPU only)
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy scipy pyproj laspy lazrs PyYAML usd-core pytest
+      - name: Run tests
+        run: python -m pytest tests -q

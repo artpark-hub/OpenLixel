@@ -211,7 +211,7 @@ function readout(html) {
   r.innerHTML = html;
   r.style.display = "block";
 }
-let poly = [], polyLine = null;
+let poly = [], polyLine = null, lastPolygon = null;
 function polyPreview() {
   if (polyLine) { polyLine.geometry.dispose(); measures.remove(polyLine); polyLine = null; }
   if (poly.length > 1) { polyLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(poly), lineMat); polyLine.renderOrder = 10; measures.add(polyLine); }
@@ -232,6 +232,7 @@ function closePolygon() {
   addLine([...poly, poly[0]]);
   if (tool === "volume") { requestVolume(poly.map((p) => p.toArray()), c); poly = []; return; }
   addLabel(c, `${area.toFixed(2)} m²`);
+  lastPolygon = poly.map((p) => [+p.x.toFixed(3), +p.y.toFixed(3), +p.z.toFixed(3)]);
   readout(`<b>Area</b> ${area.toFixed(3)} m²<br>plan (horizontal) ${plan.toFixed(3)} m² · perimeter ${per.toFixed(2)} m · ${poly.length} corners`);
   poly = [];
 }
@@ -292,7 +293,9 @@ function clearMeasures() {
 let down = null;
 renderer.domElement.addEventListener("pointerdown", (e) => { down = [e.clientX, e.clientY]; });
 renderer.domElement.addEventListener("pointerup", (e) => {
-  if (!tool || !down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+  if (!tool && !panoMode) { const i = nearestMarker(e); if (i >= 0) openPano(i); return; }
+  if (!tool || panoMode) return;
   const p = pick(e);
   if (p) onPick(p);
   else status.textContent = "no surface under the cursor";
@@ -306,7 +309,9 @@ renderer.domElement.addEventListener("dblclick", (e) => {
   camera.position.copy(p).add(off.multiplyScalar(0.6));
 });
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { pending = null; poly = []; setTool(null); }
+  if (e.key === "Escape") { if (panoMode) { closePano(); return; } pending = null; poly = []; setTool(null); }
+  if (panoMode && e.key === "ArrowRight") $("p-next").click();
+  if (panoMode && e.key === "ArrowLeft") $("p-prev").click();
   if (e.key === "Enter" && (tool === "area" || tool === "volume")) closePolygon();
   if (e.key === "f") fit();
   if (e.key === "t") fit(true);
@@ -359,19 +364,35 @@ const EDIT_COL = { delete: 0xff5a5a, keep: 0x5ad17a, classify: 0x5aa8ff };
 function drawEdits() {
   for (const c of [...editBoxes.children]) { c.geometry.dispose(); editBoxes.remove(c); }
   edits.forEach((e) => {
-    const b = new THREE.Box3(new THREE.Vector3(...e.box[0]), new THREE.Vector3(...e.box[1]));
-    editBoxes.add(new THREE.Box3Helper(b, EDIT_COL[e.op]));
+    if (e.polygon) {                 // draw the prism outline (at its z range, or around the clip-box floor)
+      const z0 = e.zrange ? e.zrange[0] : (S.floor_z ?? S.bbox[0][2]), z1 = e.zrange ? e.zrange[1] : z0 + 3;
+      const pts = [];
+      for (const z of [z0, z1]) { e.polygon.forEach((c) => pts.push(new THREE.Vector3(c[0], c[1], z))); pts.push(new THREE.Vector3(e.polygon[0][0], e.polygon[0][1], z)); }
+      const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: EDIT_COL[e.op] }));
+      editBoxes.add(l);
+    } else {
+      const b = new THREE.Box3(new THREE.Vector3(...e.box[0]), new THREE.Vector3(...e.box[1]));
+      editBoxes.add(new THREE.Box3Helper(b, EDIT_COL[e.op]));
+    }
   });
   $("e-list").innerHTML = edits.length ? edits.map((e, i) =>
     `<div class="row"><span>${i + 1}. ${e.op}${e.op === "classify" ? " → class " + e.class : ""} ` +
-    `(${(e.box[1][0] - e.box[0][0]).toFixed(1)}×${(e.box[1][1] - e.box[0][1]).toFixed(1)}×${(e.box[1][2] - e.box[0][2]).toFixed(1)} m)</span>` +
+    (e.polygon ? `(polygon, ${e.polygon.length} corners)` :
+     `(${(e.box[1][0] - e.box[0][0]).toFixed(1)}×${(e.box[1][1] - e.box[0][1]).toFixed(1)}×${(e.box[1][2] - e.box[0][2]).toFixed(1)} m)`) + `</span>` +
     `<button data-i="${i}" class="e-rm">×</button></div>`).join("") : "no edits";
   document.querySelectorAll(".e-rm").forEach((b) => b.onclick = () => { edits.splice(+b.dataset.i, 1); drawEdits(); });
 }
 function addEdit(op) {
-  if (!clip.on) { $("e-status").textContent = "turn on the clip box and size it around the region first"; return; }
-  const e = { op, box: [clip.lo.toArray().map((v) => +v.toFixed(3)), clip.hi.toArray().map((v) => +v.toFixed(3))],
-              layers: ["points", "splat", "mesh"] };
+  let e;
+  if ($("e-region").value === "poly") {
+    if (!lastPolygon) { $("e-status").textContent = "draw a polygon with the Area tool first"; return; }
+    e = { op, polygon: lastPolygon.map((c) => [c[0], c[1]]), layers: ["points", "splat", "mesh"] };
+    if (clip.on) e.zrange = [+clip.lo.z.toFixed(3), +clip.hi.z.toFixed(3)];
+  } else {
+    if (!clip.on) { $("e-status").textContent = "turn on the clip box and size it around the region first"; return; }
+    e = { op, box: [clip.lo.toArray().map((v) => +v.toFixed(3)), clip.hi.toArray().map((v) => +v.toFixed(3))],
+          layers: ["points", "splat", "mesh"] };
+  }
   if (op === "classify") e.class = +$("e-cls").value;
   edits.push(e);
   drawEdits();
@@ -414,6 +435,103 @@ async function connectServer() {
     }
   } catch (e) { /* static hosting: view-only */ }
 }
+
+// ---------------------------------------------------------------- 360 panoramas
+let panoItems = [], panoMarkers = null, panoMode = null;
+const panoMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, depthTest: false,
+  uniforms: { map: { value: null }, uC: { value: new THREE.Vector3() }, uYaw: { value: 0 } },
+  vertexShader: `varying vec3 vW; void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz;
+                 gl_Position = projectionMatrix * viewMatrix * w; }`,
+  // exact equirectangular lookup in the panorama frame (z up, centre column = scanner heading, lon grows to the right)
+  fragmentShader: `uniform sampler2D map; uniform vec3 uC; uniform float uYaw; varying vec3 vW;
+    const float PI = 3.141592653589793;
+    void main() {
+      vec3 d = normalize(vW - uC);
+      float c = cos(uYaw), s = sin(uYaw);
+      vec3 p = vec3(c * d.x + s * d.y, -s * d.x + c * d.y, d.z);   // map -> panorama frame
+      float lon = atan(-p.y, p.x), lat = asin(clamp(p.z, -1.0, 1.0));
+      gl_FragColor = texture2D(map, vec2((lon + PI) / (2.0 * PI), (lat + PI / 2.0) / PI));
+    }`,
+});
+const panoSphere = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 32), panoMat);
+panoSphere.renderOrder = 100;
+panoSphere.frustumCulled = false;
+panoSphere.visible = false;
+scene.add(panoSphere);
+const texLoader = new THREE.TextureLoader();
+
+function loadPanoramas(L) {
+  panoItems = L.items;
+  const g = new THREE.BufferGeometry().setFromPoints(panoItems.map((it) => new THREE.Vector3(...it.p)));
+  panoMarkers = new THREE.Points(g, new THREE.PointsMaterial({ color: 0x4fd1ff, size: 10, sizeAttenuation: false }));
+  scene.add(panoMarkers);
+  $("m-pano").textContent = panoItems.length;
+}
+function nearestMarker(ev, px = 14) {
+  if (!panoMarkers || !panoMarkers.visible) return -1;
+  let best = -1, bd = px;
+  const r = renderer.domElement.getBoundingClientRect();
+  panoItems.forEach((it, i) => {
+    const v = new THREE.Vector3(...it.p).project(camera);
+    if (v.z > 1) return;
+    const d = Math.hypot((v.x + 1) / 2 * r.width - (ev.clientX - r.left), (1 - v.y) / 2 * r.height - (ev.clientY - r.top));
+    if (d < bd) { bd = d; best = i; }
+  });
+  return best;
+}
+function openPano(i) {
+  const it = panoItems[i];
+  if (!panoMode) {
+    panoMode = { cam: camera.position.clone(), tgt: controls.target.clone(), fov: camera.fov,
+                 vis: [tiles && tiles.group.visible, splat && splat.visible, mesh && mesh.visible, traj && traj.visible] };
+    for (const o of [tiles && tiles.group, splat, mesh, traj, panoMarkers, editBoxes, measures]) if (o) o.visible = false;
+    controls.enableZoom = false; controls.enablePan = false; controls.rotateSpeed = -0.4;
+  }
+  panoMode.i = i;
+  const c = new THREE.Vector3(...it.p);
+  status.textContent = "loading 360° photo…";
+  texLoader.load(it.url, (tex) => {
+    tex.generateMipmaps = false; tex.minFilter = THREE.LinearFilter;          // no seam at the wrap-around
+    if (panoMat.uniforms.map.value) panoMat.uniforms.map.value.dispose();
+    panoMat.uniforms.map.value = tex;
+  });
+  panoMat.uniforms.uC.value.copy(c);
+  panoMat.uniforms.uYaw.value = it.yaw;
+  panoSphere.position.copy(c);
+  panoSphere.visible = true;
+  // keep the current viewing direction when stepping between photos
+  const dir = controls.target.clone().sub(camera.position).normalize();
+  if (!isFinite(dir.x) || dir.lengthSq() < 0.5) dir.set(Math.cos(it.yaw), Math.sin(it.yaw), 0);
+  camera.position.copy(c);
+  controls.target.copy(c).add(dir.multiplyScalar(0.01));
+  camera.near = 0.001; camera.updateProjectionMatrix();
+  controls.update();
+  $("panobar").style.display = "flex";
+  $("p-info").textContent = `${i + 1} / ${panoItems.length}`;
+}
+function closePano() {
+  if (!panoMode) return;
+  panoSphere.visible = false;
+  const [a, b, c, d] = panoMode.vis;
+  if (tiles) tiles.group.visible = !!a; if (splat) splat.visible = !!b; if (mesh) mesh.visible = !!c; if (traj) traj.visible = !!d;
+  for (const o of [panoMarkers, editBoxes, measures]) if (o) o.visible = true;
+  camera.position.copy(panoMode.cam); controls.target.copy(panoMode.tgt); camera.fov = panoMode.fov;
+  controls.enableZoom = true; controls.enablePan = true; controls.rotateSpeed = 1;
+  camera.near = Math.max(0.01, bboxSize / 5000); camera.updateProjectionMatrix();
+  controls.update();
+  panoMode = null;
+  $("panobar").style.display = "none";
+}
+$("p-prev").onclick = () => panoMode && openPano((panoMode.i - 1 + panoItems.length) % panoItems.length);
+$("p-next").onclick = () => panoMode && openPano((panoMode.i + 1) % panoItems.length);
+$("p-exit").onclick = closePano;
+$("l-pano").onchange = (e) => { if (panoMarkers) panoMarkers.visible = e.target.checked; };
+renderer.domElement.addEventListener("wheel", (e) => {              // in 360 mode the wheel zooms the lens
+  if (!panoMode) return;
+  camera.fov = THREE.MathUtils.clamp(camera.fov + Math.sign(e.deltaY) * 4, 25, 100);
+  camera.updateProjectionMatrix();
+}, { passive: true });
 
 // ---------------------------------------------------------------- UI wiring
 function fmtCount(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : String(n); }
@@ -488,9 +606,10 @@ async function main() {
   if (L.mesh) $("m-mesh").textContent = fmtCount(L.mesh.triangles) + " tris";
   else $("row-mesh").style.display = "none";
   if (L.trajectory) loadTrajectory(L.trajectory); else $("row-traj").style.display = "none";
+  if (L.panoramas && L.panoramas.items.length) loadPanoramas(L.panoramas); else $("row-pano").style.display = "none";
   pointMat.uniforms.uSize.value = 2 * renderer.getPixelRatio();
   const q = new URLSearchParams(location.search);      // ?splat=1&mesh=1&pc=0 for links
-  for (const [k, id] of [["splat", "l-splat"], ["mesh", "l-mesh"], ["pc", "l-pc"], ["traj", "l-traj"]]) {
+  for (const [k, id] of [["splat", "l-splat"], ["mesh", "l-mesh"], ["pc", "l-pc"], ["traj", "l-traj"], ["pano", "l-pano"]]) {
     if (q.has(k) && $(id).closest(".row").style.display !== "none") {
       $(id).checked = q.get(k) !== "0";
       $(id).dispatchEvent(new Event("change"));
@@ -498,6 +617,7 @@ async function main() {
   }
   fit(q.get("view") === "top");
   connectServer();
+  if (q.has("p") && panoItems.length) openPano(Math.min(+q.get("p"), panoItems.length - 1));
   if (q.has("color")) { $("c-mode").value = q.get("color"); pointMat.uniforms.uMode.value = +q.get("color"); }
   const cam = (q.get("cam") || "").split(",").map(Number);
   if (cam.length === 6 && cam.every(Number.isFinite)) {
@@ -534,14 +654,14 @@ renderer.setAnimationLoop(() => {
     frames = 0; tLast = now;
     const loading = tiles ? tiles.stats.downloading + tiles.stats.parsing : 0;
     status.textContent = `${fmtCount(countPoints())} points shown · ${fps.toFixed(0)} fps` +
-      (loading ? ` · loading ${loading} tiles` : "") + (tool ? ` · ${tool}: click ${pending ? "second" : "first"} point` : "");
+      (loading ? ` · loading ${loading} tiles` : "") + (tool ? ` · ${tool}: click ${pending ? "second" : "first"} point` : "") + (panoMode ? " · 360° view: drag to look, wheel to zoom, ←/→ next photo, Esc to exit" : "");
   }
 });
 
 // scripting / automated screenshots: window.openlixel.snapshot() -> PNG data URL
 window.openlixel = {
   THREE, renderer, scene, camera, controls, fit,
-  get tiles() { return tiles; }, get splat() { return splat; },
+  get tiles() { return tiles; }, get splat() { return splat; }, openPano, closePano,
   snapshot() { renderer.render(scene, camera); return renderer.domElement.toDataURL("image/png"); },
 };
 

@@ -237,8 +237,30 @@ def run(ctx):
     else:
         strategy = DefaultStrategy(refine_start_iter=500, refine_stop_iter=int(cfg["iters"] * cfg.get("refine_stop_frac", 0.5)),
                                    grow_grad2d=cfg.get("grow_grad2d", 0.0002),
-                                   reset_every=3000, refine_every=100, absgrad=False)
+                                   reset_every=3000, refine_every=100, absgrad=cfg.get("absgrad", False))
     state = strategy.initialize_state()
+    # per-photo camera pose refinement: one small 6-DoF correction per fisheye frame, shared by its
+    # rectified views (applied in the physical camera frame); undoes pose / sync noise that otherwise
+    # averages the photos into a blurred splat
+    frame_of = {}
+    fidx = np.array([frame_of.setdefault(k.rsplit("#", 1)[0], len(frame_of)) for k in views.keys])
+    rv = np.stack([view_rotations(cfg["view_yaws_deg"])[int(k.rsplit("#", 1)[1])] for k in views.keys])
+    Rv = torch.as_tensor(rv, dtype=torch.float32, device=dev)
+    pose_on = bool(cfg.get("pose_opt", False))
+    dpose = torch.nn.Parameter(torch.zeros(len(frame_of), 6, device=dev))
+    pose_optim = torch.optim.Adam([dpose], lr=cfg.get("pose_lr", 1e-5)) if pose_on else None
+    from ..lidar_ba import _so3_exp
+
+    def corrected(i, T_cw):
+        """T_view' = Tv^T E Tv T_view with E = exp(delta of this photo) in the physical camera frame."""
+        if not pose_on:
+            return T_cw
+        d = dpose[fidx[i]][None]
+        E = torch.eye(4, device=dev)
+        E = torch.cat([torch.cat([_so3_exp(d[:, :3].double()).float()[0], d[0, 3:, None]], 1), E[3:]], 0)
+        Tv = torch.eye(4, device=dev)
+        Tv[:3, :3] = Rv[i]
+        return Tv.T @ E @ Tv @ T_cw
     K = views.K.to(dev)[None]
     decay = cfg.get("lr_decay_iters") or cfg["iters"]
     sched = torch.optim.lr_scheduler.ExponentialLR(opt["means"], gamma=0.01 ** (1.0 / decay))
@@ -295,11 +317,13 @@ def run(ctx):
     for it in range(cfg["iters"]):
         i = int(train[rng.integers(len(train))])
         gt, mask, T_cw = views.get(i, dev)
+        T_cw = corrected(i, T_cw)
         sh_deg = min(cfg["sh_degree"], it // 1000)
         colors = torch.cat([params["sh0"], params["shN"]], 1)
         img, alpha, info = rasterization(params["means"], params["quats"], torch.exp(params["scales"]),
                                          torch.sigmoid(params["opacities"]), colors, T_cw[None], K,
                                          views.W, views.H, sh_degree=sh_deg, packed=True,
+                                         absgrad=cfg.get("absgrad", False),
                                          near_plane=0.05 / scale)
         img = img[0]
         A = (aff[i, :9] + eye).view(3, 3)
@@ -319,6 +343,10 @@ def run(ctx):
             o.zero_grad(set_to_none=True)
         aff_opt.step()
         aff_opt.zero_grad(set_to_none=True)
+        if pose_optim is not None and it >= cfg.get("pose_start", 500):
+            pose_optim.step()
+        if pose_optim is not None:
+            pose_optim.zero_grad(set_to_none=True)
         sched.step()
         if use_mcmc:
             strategy.step_post_backward(params, opt, state, it, info, lr=sched.get_last_lr()[0])
@@ -340,6 +368,12 @@ def run(ctx):
             log(f"  iter {it:6d}  loss (avg) {ema:.4f}  gaussians {len(params['means']):,}  "
                 f"{(it + 1) / (time.time() - t1):.1f} it/s")
     train_time = time.time() - t1
+    if pose_on:
+        with torch.no_grad():
+            dp = dpose.detach()
+            extra["pose_rot_deg_median"] = float(torch.rad2deg(dp[:, :3].norm(dim=1)).median())
+            extra["pose_trans_mm_median"] = float(dp[:, 3:].norm(dim=1).median() * scale * 1000)
+        log(f"  pose refinement: median {extra['pose_rot_deg_median']:.3f} deg, {extra['pose_trans_mm_median']:.1f} mm per photo")
 
     # ---- evaluation on held-out views (per-image colour affine fitted by least squares,
     # since held-out images have no learned exposure correction)
@@ -353,6 +387,7 @@ def run(ctx):
     rep = {"views_train": len(train), "views_test": len(test), "gaussians": int(len(params["means"])),
            "iterations": cfg["iters"], "train_seconds": round(train_time, 1),
            "psnr": psnrs, "ssim": ssims, "lpips": extra.get("lpips"), "sharpness": extra.get("sharpness"),
+           "pose_rot_deg_median": extra.get("pose_rot_deg_median"), "pose_trans_mm_median": extra.get("pose_trans_mm_median"),
            "file": out}
     write_json(os.path.join(d, "report.json"), rep)
     log(f"splat: {rep['gaussians']:,} Gaussians, held-out PSNR {rep['psnr']:.2f} dB, SSIM {rep['ssim']:.3f}, "

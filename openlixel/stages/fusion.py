@@ -164,3 +164,27 @@ def fuse(works, out, cfg):
     with open(os.path.join(out, "transforms.json"), "w") as f:
         json.dump(transforms, f, indent=2)
     log(f"fused {len(works)} scans -> {len(fused['xyz']):,} points in {out}/fused_map.las")
+    write_fused_outputs(out, works, transforms, len(fused["xyz"]))
+
+
+def write_fused_outputs(out, works, transforms, n_points):
+    """output/ layout (summary.json, merged trajectory) so `openlixel publish` / the viewer work on fused maps."""
+    from ..util import Trajectory
+    od = os.path.join(out, "output")
+    os.makedirs(od, exist_ok=True)
+    m = os.path.join(od, "map.las")
+    if not os.path.exists(m):
+        os.replace(os.path.join(out, "fused_map.las"), m)
+        os.symlink(os.path.relpath(m, out), os.path.join(out, "fused_map.las"))   # old path keeps working
+    parts = []
+    for w in works:                                   # each scan's path, placed in the fused frame
+        tp = os.path.join(w, "output", "trajectory.txt")
+        if os.path.exists(tp):
+            M = np.array(transforms.get(w, np.eye(4).tolist()))
+            tr = Trajectory.load_tum(tp)
+            parts.append(Trajectory(tr.t, tr.p @ M[:3, :3].T + M[:3, 3], tr.q))
+    if parts:
+        t = np.concatenate([p.t for p in parts]); p = np.concatenate([p.p for p in parts]); q = np.concatenate([p.q for p in parts])
+        Trajectory(t, p, q).save_tum(os.path.join(od, "trajectory.txt"))
+    write_json(os.path.join(od, "summary.json"), {"files": {"map": m}, "points": int(n_points), "source_stage": "fuse",
+                                                 "fused_from": works, "georeferenced": False, "crs_epsg": None})

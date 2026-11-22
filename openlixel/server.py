@@ -41,12 +41,21 @@ def validate_edits(obj):
     for e in edits:
         if e.get("op") not in OPS:
             raise ValueError(f"unknown op {e.get('op')!r}")
-        box = e.get("box")
-        if not (isinstance(box, list) and len(box) == 2 and all(isinstance(c, list) and len(c) == 3 for c in box)):
-            raise ValueError("box must be [[x0,y0,z0],[x1,y1,z1]]")
-        box = [[float(v) for v in c] for c in box]
         layers = [l for l in e.get("layers", sorted(LAYERS)) if l in LAYERS]
-        item = {"op": e["op"], "box": box, "layers": layers}
+        item = {"op": e["op"], "layers": layers}
+        if "polygon" in e:
+            poly = e["polygon"]
+            if not (isinstance(poly, list) and 3 <= len(poly) <= 1000 and all(isinstance(c, list) and len(c) >= 2 for c in poly)):
+                raise ValueError("polygon must be 3..1000 [x,y] corners")
+            item["polygon"] = [[float(c[0]), float(c[1])] for c in poly]
+            zr = e.get("zrange")
+            if zr is not None:
+                item["zrange"] = [float(zr[0]), float(zr[1])]
+        else:
+            box = e.get("box")
+            if not (isinstance(box, list) and len(box) == 2 and all(isinstance(c, list) and len(c) == 3 for c in box)):
+                raise ValueError("box must be [[x0,y0,z0],[x1,y1,z1]]")
+            item["box"] = [[float(v) for v in c] for c in box]
         if e["op"] == "classify":
             item["class"] = int(e.get("class", 1))
             if not 0 <= item["class"] <= 255:

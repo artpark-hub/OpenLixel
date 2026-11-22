@@ -265,7 +265,9 @@ export. The critical path is now ingest → SLAM → map chain → colour → ex
 
 <sub>*with multi-view blending before caching. `--set parallel=1` restores one-stage-at-a-time execution (useful on small GPUs); everything also runs with `--device cpu`.</sub>
 
-**Several GPUs:** stages that run at the same time each get their own GPU. The PBS job asks
+**Several GPUs:** stages that run at the same time each get their own GPU. With 4 H200s, the
+233 m lab scan runs every stage (camera refinement, mesh, panoramas, Gaussian splat, web
+viewer, USD) in **17.4 min**, with the map finished after 8.9 min. The PBS job asks
 for 4 GPUs by default. `jobs/submit_batch.sh` submits one job per scan, so a batch of scans
 spreads over every free GPU on the cluster.
 
@@ -292,14 +294,17 @@ turns `output/` into shareable files:
 height or class. Shows the Gaussian splat ([Spark](https://sparkjs.dev)), mesh and scan
 path. Measures distance, height difference, area (surface and plan) and point coordinates
 (in EPSG coordinates when georeferenced). A **clip box** cuts sections, and *Floor-plan
-slice* shows a 1.0–1.6 m cut from above. *Copy link* saves the current view and layers in the URL.
+slice* shows a 1.0–1.6 m cut from above. **360° photos:** click a marker on the scan path to
+step inside that panorama. The photo is aligned with the 3D data; arrow keys move to the
+next one. *Copy link* saves the current view and layers in the URL.
 
 **Served from the cluster** (`openlixel serve WORK [--edit]`), the viewer also talks to the
 data:
 * **Volume:** draw a polygon. The server measures fill and cut against the plane through
   its corners, on the full-resolution map, in under a second. Clip-box heights keep ceilings
   out indoors.
-* **Edits** (`--edit`): use the clip box to *delete*, *keep only* or *re-classify* a region.
+* **Edits** (`--edit`): use the clip box or a drawn polygon to *delete*, *keep only* or
+  *re-classify* a region.
   *Save & apply on cluster* submits a GPU job that applies the edits to the full-resolution
   LAS, E57, splat and mesh, then re-publishes the viewer. That takes about 30 s for a 12 M
   point scan. Originals stay in `output/original/`, so edits can be changed or undone and
@@ -345,8 +350,7 @@ imports PLY and SPZ, so OpenLixel writes those instead.
 * **Splat sharpness** trails XGRIDS (see above). We train at about half the camera's native
   resolution, with a third of the Gaussians and 6 minutes of training.
 * **Ground classification** depends on the lidar seeing the floor (weak in small rooms).
-* **Not implemented:** free-form (lasso) selection for edits, which are box-based today, and the
-  native LCC format (see above). For editing, use CloudCompare (point
+* **Not implemented:** the native LCC format (see above). For editing, use CloudCompare (point
   clouds) and SuperSplat (splats); both open our outputs directly.
 * **Large web meshes** are decimated to 1.2 M triangles for the browser
   (`publish.web_mesh_faces`); USD and `mesh.ply` keep the full mesh.
@@ -360,7 +364,7 @@ env/bin/python -m openlixel run scan.xbin -o work --set denoise.preset=strong   
 env/bin/python -m openlixel run scan.xbin -o work --set images.anonymize=true   # blur people in outputs
 env/bin/python -m openlixel run scan.xbin -o work --set slam.engine=onboard     # use the K1's own trajectory
 env/bin/python -m openlixel run scan.xbin -o work --device cpu                  # no GPU
-env/bin/python -m openlixel fuse work_a work_b -o fused                         # merge overlapping scans
+env/bin/python -m openlixel fuse work_a work_b -o fused                         # merge overlapping scans (then: publish fused)
 env/bin/python -m openlixel run scan.xbin -o work --set export.e57=true        # also write map.e57
 env/bin/python -m openlixel info scan.xbin                                      # what is inside a scan
 env/bin/python -m openlixel report work                                         # (re)write work/output/report.html

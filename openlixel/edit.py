@@ -2,7 +2,9 @@
 
 WORK/edits.json:  {"edits": [{"op": "delete" | "keep" | "classify", "box": [[x0,y0,z0], [x1,y1,z1]],
                               "class": 2, "layers": ["points", "splat", "mesh"]}, ...]}
-Boxes are axis-aligned in the map frame (what the viewer's clip box shows). Edits are always
+A region is either an axis-aligned "box" (the viewer's clip box) or a "polygon" [[x,y],...]
+(drawn with the Area tool) extruded vertically, optionally limited by "zrange": [z0, z1].
+All coordinates are in the map frame. Edits are always
 applied to the untouched originals (moved to output/original/ on the first apply), so the list
 can be changed or emptied and re-applied at any time. Point tests run on the GPU when one is
 available. Afterwards the publish stage rebuilds the viewer data (3D Tiles, SPZ, USD).
@@ -30,6 +32,19 @@ def _in_box(xyz, box, dev):
     return (X.abs() <= h).all(1).cpu().numpy()
 
 
+def _in_region(xyz, e, dev):
+    if "polygon" in e:
+        poly = np.asarray(e["polygon"], np.float64)[:, :2]
+        lo, hi = poly.min(0), poly.max(0)
+        m = np.all((xyz[:, :2] >= lo) & (xyz[:, :2] <= hi), 1)
+        if e.get("zrange"):
+            m &= (xyz[:, 2] >= min(e["zrange"])) & (xyz[:, 2] <= max(e["zrange"]))
+        idx = np.nonzero(m)[0]
+        m[idx] = _point_in_polygon(np.asarray(xyz)[idx, :2], poly)
+        return m
+    return _in_box(xyz, e["box"], dev)
+
+
 def edit_masks(xyz, edits, layer, dev):
     """-> (keep mask, {index: new class}) for points / Gaussians / vertices of one layer."""
     keep = np.ones(len(xyz), bool)
@@ -37,7 +52,7 @@ def edit_masks(xyz, edits, layer, dev):
     for e in edits:
         if layer not in e.get("layers", ["points", "splat", "mesh"]):
             continue
-        inside = _in_box(xyz, e["box"], dev)
+        inside = _in_region(xyz, e, dev)
         if e["op"] == "delete":
             keep &= ~inside
         elif e["op"] == "keep":

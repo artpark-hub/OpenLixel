@@ -158,6 +158,34 @@ def run(ctx):
         scene["layers"]["trajectory"] = {"points": np.round(p[::step], 3).tolist(),
                                          "length_m": float(np.linalg.norm(np.diff(p, axis=0), axis=1).sum())}
 
+    # ---- 360 panoramas (web-sized copies + positions in the map frame)
+    pdir = os.path.join(out, "panoramas")
+    if cfg.get("panoramas", True) and os.path.exists(os.path.join(pdir, "poses.csv")):
+        import cv2
+        rows = np.atleast_2d(np.loadtxt(os.path.join(pdir, "poses.csv"), delimiter=","))
+        wdir = os.path.join(data, "pano")
+        if os.path.exists(wdir):
+            shutil.rmtree(wdir)
+        os.makedirs(wdir)
+        items = []
+        W = int(cfg.get("pano_width", 2048))
+
+        def one(r):
+            src = os.path.join(pdir, f"{r[0]:.6f}.jpg")
+            im = cv2.imread(src)
+            if im is None:
+                return None
+            if im.shape[1] > W:
+                im = cv2.resize(im, (W, W // 2), interpolation=cv2.INTER_AREA)
+            name = f"{r[0]:.6f}.jpg"
+            cv2.imwrite(os.path.join(wdir, name), im, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            return {"url": f"data/pano/{name}", "p": [round(float(v), 3) for v in r[1:4]], "yaw": round(float(r[4]), 5)}
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(8) as ex:
+            items = [x for x in ex.map(one, rows) if x]
+        scene["layers"]["panoramas"] = {"items": items, "frame": "z up, column centre = scanner heading (yaw)"}
+        log(f"  360 panoramas: {len(items)} for the web viewer")
+
     write_json(os.path.join(data, "scene.json"), scene)
     install_viewer(web)
     rep["web"] = web
