@@ -94,7 +94,10 @@ DEFAULTS = {
               "affine_lr": 1e-3, "opacity_reg": 0.01, "scale_reg": 0.01,
               # standard 3DGS densification beat MCMC on lidar-initialised scenes: MCMC relocation pulls
               # Gaussians off the lidar surfaces (held-out PSNR fell over training); 10x lower means lr
-              "strategy": "default", "means_lr_scale": 0.1, "init_opacity": 0.1},
+              "strategy": "default", "means_lr_scale": 0.1, "init_opacity": 0.1,
+              # per-photo pose refinement (~0.1 deg / 7 mm per photo): LPIPS 0.304 -> 0.289, SSIM 0.833 -> 0.840
+              # on held-out views, +1.4 min. camera=fisheye (native fisheye photos) did not beat it on shared views.
+              "pose_opt": True, "camera": "pinhole"},
     "pano": {"every": 10, "width": 4096, "max_theta_deg": 88.0, "feather_deg": 6.0},
     "publish": {"title": "", "tiles": True, "tiles_max_points": 50_000, "tiles_res": 128,
                 "spz": True, "web_mesh": True, "web_mesh_faces": 1_200_000, "trajectory_points": 5000,

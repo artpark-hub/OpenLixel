@@ -335,6 +335,8 @@ def run(ctx):
     N = len(views)
     test = [i for i in range(N) if i % cfg["holdout"] == cfg["holdout"] // 2]
     train = [i for i in range(N) if i % cfg["holdout"] != cfg["holdout"] // 2]
+    if cfg.get("train_on_all"):            # like commercial tools: every photo trains (the scores then measure fit)
+        train = list(range(N))
     lrs = {"means": 1.6e-4 * cfg.get("means_lr_scale", 1.0), "scales": 5e-3, "quats": 1e-3, "opacities": 5e-2,
            "sh0": 2.5e-3, "shN": 2.5e-3 / 20}
     opt = {k: torch.optim.Adam([params[k]], lr=lr, eps=1e-15) for k, lr in lrs.items()}
