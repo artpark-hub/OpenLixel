@@ -10,7 +10,8 @@ const status = $("status");
 const view = $("view");
 
 const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const MOBILE = window.matchMedia("(max-width: 640px)").matches || /Mobi|Android/i.test(navigator.userAgent);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, MOBILE ? 1.5 : 2));   // phones: fewer pixels to shade
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setClearColor(0x101317);
 view.appendChild(renderer.domElement);
@@ -98,6 +99,7 @@ async function loadPointCloud(L) {
   tiles = new TilesRenderer(L.url);
   tiles.setCamera(camera);
   tiles.setResolutionFromRenderer(camera, renderer);
+  if (MOBILE) $("c-detail").value = 6;               // phones: about half the points of the desktop default
   tiles.errorTarget = 48 / +$("c-detail").value;
   tiles.addEventListener("load-model", ({ scene: s }) => s.traverse((o) => { if (o.isPoints) prepPoints(o); }));
   scene.add(tiles.group);
@@ -117,6 +119,7 @@ async function loadSplat(L) {
   scene.add(splat);
   await splat.initialized;
   updateClip();
+  previewSplatEdits();
 }
 
 async function loadMesh(L) {
@@ -151,7 +154,8 @@ function loadTrajectory(L) {
 
 // ---------------------------------------------------------------- camera helpers
 function fit(top = false) {
-  const d = bboxSize;
+  // portrait screens (phones) need to step back so the scene's width still fits
+  const d = bboxSize * Math.max(1, 1.2 / camera.aspect);
   controls.target.copy(bboxCentre);
   if (top) camera.position.copy(bboxCentre).add(new THREE.Vector3(0, -0.001 * d, 1.25 * d));
   else camera.position.copy(bboxCentre).add(new THREE.Vector3(-0.45 * d, -0.75 * d, 0.55 * d));
@@ -379,7 +383,28 @@ let edits = [];
 const editBoxes = new THREE.Group();
 scene.add(editBoxes);
 const EDIT_COL = { delete: 0xff5a5a, keep: 0x5ad17a, classify: 0x5aa8ff };
+let splatEditObjs = [];
+function previewSplatEdits() {
+  // box edits shown on the splat before they are applied (Spark SDF edits): delete = hide inside,
+  // keep = hide outside. Polygons have no SDF equivalent: shown as outlines only.
+  for (const o of splatEditObjs) scene.remove(o);
+  splatEditObjs = [];
+  if (!sparkMod || !splat) return;
+  const { SplatEdit, SplatEditSdf, SplatEditSdfType, SplatEditRgbaBlendMode } = sparkMod;
+  for (const e of edits) {
+    if (!e.box || e.op === "classify") continue;
+    const ed = new SplatEdit({ rgbaBlendMode: SplatEditRgbaBlendMode.MULTIPLY, softEdge: 0.0 });
+    const b = new SplatEditSdf({ type: SplatEditSdfType.BOX, invert: e.op === "keep", opacity: 0 });
+    const lo = new THREE.Vector3(...e.box[0]), hi = new THREE.Vector3(...e.box[1]);
+    b.position.copy(lo).add(hi).multiplyScalar(0.5);
+    b.scale.copy(hi).sub(lo).multiplyScalar(0.5);
+    ed.addSdf(b);
+    scene.add(ed);
+    splatEditObjs.push(ed);
+  }
+}
 function drawEdits() {
+  previewSplatEdits();
   for (const c of [...editBoxes.children]) { c.geometry.dispose(); editBoxes.remove(c); }
   edits.forEach((e) => {
     if (e.polygon) {                 // draw the prism outline (at its z range, or around the clip-box floor)
@@ -680,6 +705,7 @@ renderer.setAnimationLoop(() => {
 window.openlixel = {
   THREE, renderer, scene, camera, controls, fit,
   get tiles() { return tiles; }, get splat() { return splat; }, openPano, closePano,
+  setEdits(list) { edits = list; drawEdits(); },
   snapshot() { renderer.render(scene, camera); return renderer.domElement.toDataURL("image/png"); },
 };
 
