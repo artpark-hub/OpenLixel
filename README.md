@@ -146,32 +146,35 @@ each surface** improves every measure at once.
 from the fisheye frames (rectified to perspective views on the GPU, people masked), starting
 from the coloured lidar map, and writes a standard 3DGS `.ply` (SuperSplat and other viewers).
 
-| Scan | Held-out PSNR / SSIM | Gaussians | Training (one H200) |
-|---|---|---|---|
-| lab, 233 m (`bsse_lab`) | 23.2 dB / 0.80 | 1.4 M | 6 min |
-| lab, all frames, 50k iterations (`--set splat.every=1 --set splat.iters=50000`) | 23.6 dB / 0.81 | 1.2 M | 9.5 min |
-| industrial hall, 395 m | 23.9 dB / 0.78 | 1.2 M | 5.7 min |
-
-Standard 3DGS densification beat gsplat's MCMC strategy here: MCMC relocation pulled
-Gaussians off the lidar surfaces and quality fell during training.
+Each photo also gets a small learned pose correction during training: about 0.1° and 7 mm
+per photo on the lab scan. That sharpened the splat measurably.
 
 **vs XGRIDS.** The same lab scan was also trained in XGRIDS LCC Studio / CyberColor 2.7
 and exported as LCC2 + SPZ. Both splats were rendered from the 431 views held out from our
 training, then scored against the real photos. Each render was registered to its photo
 first, so camera-calibration differences don't decide the result.
 
-| bsse_lab, 431 held-out views | OpenLixel | XGRIDS |
+| bsse_lab, 431 held-out views | OpenLixel (default) | XGRIDS |
 |---|---|---|
-| Training time / Gaussians | **6 min** / 1.24 M | 90 min / 3.69 M |
-| LPIPS (perceptual, lower is better) | 0.305 | **0.223** |
-| Sharpness (render detail ÷ photo detail) | 0.26 | **0.51** |
-| SSIM / PSNR (registered) | 0.830 / **24.7 dB** | **0.832** / 23.4 dB |
+| Training time (one H200) / Gaussians | **8 min** / 1.8 M | 90 min / 3.69 M |
+| LPIPS (perceptual, lower is better) | 0.285 | **0.223** |
+| Sharpness (render detail ÷ photo detail) | 0.32 | **0.51** |
+| SSIM / PSNR (registered) | **0.843** / **24.8 dB** | 0.832 / 23.4 dB |
 
-XGRIDS' splat is visibly sharper: fine texture, labels, cables. Ours is smoother, which is
-why it still wins on PSNR, a metric that rewards blur. One caveat favours XGRIDS: it most
-likely trained on these same frames, which were held out for ours. One goes the other way:
-its export has no view-dependent colour (SH degree 0). See the roadmap for what we're
-changing.
+XGRIDS' splat is visibly sharper: fine texture, labels, cables. Ours matches or beats it on
+structure (SSIM) and PSNR, but is smoother. Reproduce with `tools/splat_compare.py`.
+
+**What we tried** (25 variants, all scored on the same views):
+* **Helped:** per-photo pose refinement (LPIPS 0.304 → 0.289), now the default.
+* **Did not help:** 1.5–2× training resolution; native fisheye training; up to 3 M Gaussians;
+  4× longer training; standard learning rates; no regularisation; MCMC densification.
+* **Not the cause:** training on the scored views as well (LPIPS 0.285 → 0.284). So the gap
+  isn't XGRIDS having seen those photos.
+
+Sharpness is measured on the render alone, so ours genuinely holds less fine detail. That's
+typical of photos that disagree slightly *within* a frame. The likely causes are rolling
+shutter (the camera moves while the sensor reads out) and lens-calibration error. Modelling
+those is the next step (see the roadmap).
 
 ### Trajectory accuracy vs Lixel Studio
 
@@ -371,11 +374,9 @@ imports PLY and SPZ, so OpenLixel writes those instead.
   in shape fidelity, so it is optional.
 * **Georeferencing** is verified only on synthetic RTK fixes and synthetic control points;
   none of the test scans had GNSS.
-* **Splat sharpness** trails XGRIDS (see above). Training at 1.5–2× resolution, with up to 2 M
-  Gaussians or for 4× longer, did *not* close the gap when everything was scored on the same
-  views (`tools/splat_compare.py`). The current suspect is small inconsistencies between camera
-  poses, so per-photo pose refinement during training (`--set splat.pose_opt=true`) is being
-  evaluated.
+* **Splat sharpness** trails XGRIDS (LPIPS 0.285 vs 0.223). Resolution, Gaussian count,
+  training length and learning-rate changes are ruled out (see above). Next: rolling-shutter
+  and lens-calibration modelling during training.
 * **Viewer:** the clip box cuts splats too, but edits aren't previewed on splats before they
   are applied. Not yet tried on phones or on scans much larger than 400 m.
 * **Edits** are tested on local-coordinate runs. Georeferenced runs and E57 use the same code

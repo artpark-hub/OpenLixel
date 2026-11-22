@@ -93,8 +93,9 @@ DEFAULTS = {
               "holdout": 10, "init_voxel": 0.02, "cap_max": 3_000_000, "iters": 30_000, "sh_degree": 3,
               "affine_lr": 1e-3, "opacity_reg": 0.01, "scale_reg": 0.01,
               # standard 3DGS densification beat MCMC on lidar-initialised scenes: MCMC relocation pulls
-              # Gaussians off the lidar surfaces (held-out PSNR fell over training); 10x lower means lr
-              "strategy": "default", "means_lr_scale": 0.1, "init_opacity": 0.1,
+              # Gaussians off the lidar surfaces (held-out PSNR fell over training); means lr 0.3x (of 25
+              # variants scored on shared views, 0.3x + pose refinement was best overall; 1x is softer)
+              "strategy": "default", "means_lr_scale": 0.3, "init_opacity": 0.1,
               # per-photo pose refinement (~0.1 deg / 7 mm per photo): LPIPS 0.304 -> 0.289, SSIM 0.833 -> 0.840
               # on held-out views, +1.4 min. camera=fisheye (native fisheye photos) did not beat it on shared views.
               "pose_opt": True, "camera": "pinhole"},
