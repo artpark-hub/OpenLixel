@@ -195,7 +195,9 @@ def run(ctx):
     from gsplat.strategy import DefaultStrategy, MCMCStrategy
     from .mapbuild import trajectory_for
     cfg = ctx.cfg["splat"]
-    d = ctx.stage_dir(NAME)
+    tag = cfg.get("tag") or ""                        # experiments: separate folder + output file
+    d = ctx.stage_dir(NAME) if not tag else os.path.join(ctx.work, f"15_splat_{tag}")
+    os.makedirs(d, exist_ok=True)
     dev = ctx.device
     torch.manual_seed(0)
     traj = trajectory_for(ctx)
@@ -233,14 +235,28 @@ def run(ctx):
         strategy = MCMCStrategy(cap_max=cfg["cap_max"], noise_lr=cfg.get("noise_lr", 5e5), refine_start_iter=500,
                                 refine_stop_iter=int(cfg["iters"] * 0.8), refine_every=100)
     else:
-        strategy = DefaultStrategy(refine_start_iter=500, refine_stop_iter=int(cfg["iters"] * 0.5),
+        strategy = DefaultStrategy(refine_start_iter=500, refine_stop_iter=int(cfg["iters"] * cfg.get("refine_stop_frac", 0.5)),
+                                   grow_grad2d=cfg.get("grow_grad2d", 0.0002),
                                    reset_every=3000, refine_every=100, absgrad=False)
     state = strategy.initialize_state()
     K = views.K.to(dev)[None]
     decay = cfg.get("lr_decay_iters") or cfg["iters"]
     sched = torch.optim.lr_scheduler.ExponentialLR(opt["means"], gamma=0.01 ** (1.0 / decay))
+    try:                                              # perceptual metric, if installed (weights cached offline)
+        import lpips
+        lp = lpips.LPIPS(net="alex", verbose=False).to(dev).eval()
+    except Exception:
+        lp = None
+    lap = torch.tensor([[0, 1, 0], [1, -4, 1], [0, 1, 0]], dtype=torch.float32, device=dev).view(1, 1, 3, 3)
+
+    def sharp(x, m):                                  # mean |Laplacian| of luminance inside the mask
+        g = (x * torch.tensor([0.299, 0.587, 0.114], device=dev)).sum(-1)[None, None]
+        return float(torch.nn.functional.conv2d(g, lap, padding=1)[0, 0].abs()[m].mean())
+
+    extra = {}
+
     def evaluate(idx, save_dir=None):
-        ps, ss = [], []
+        ps, ss, ls, sr = [], [], [], []
         with torch.no_grad():
             colors = torch.cat([params["sh0"], params["shN"]], 1)
             for i in idx:
@@ -258,10 +274,19 @@ def run(ctx):
                 ps.append(float(10 * torch.log10(1 / mse)))
                 sm = ssim(img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])[0].mean(0)
                 ss.append(float(sm[mask].mean()))
+                if save_dir is not None:
+                    sr.append(sharp(img, mask) / max(sharp(gt, mask), 1e-6))
+                    if lp is not None:
+                        m3 = mask[..., None].float()
+                        a = (img * m3 + gt * (1 - m3)).permute(2, 0, 1)[None] * 2 - 1
+                        ls.append(float(lp(a, gt.permute(2, 0, 1)[None] * 2 - 1)))
                 if save_dir and len(ps) <= 4:
                     import cv2
                     side = torch.cat([gt, img], 1).mul(255).byte().cpu().numpy()[:, :, ::-1]
                     cv2.imwrite(os.path.join(save_dir, f"test_{len(ps)}.jpg"), side)
+        if save_dir is not None:
+            extra["sharpness"] = float(np.mean(sr)) if sr else None
+            extra["lpips"] = float(np.mean(ls)) if ls else None
         return float(np.mean(ps)), float(np.mean(ss)) if ss else None
 
     rng = np.random.default_rng(0)
@@ -320,15 +345,16 @@ def run(ctx):
     # since held-out images have no learned exposure correction)
     psnrs, ssims = evaluate(test, save_dir=d)
     from .export import output_dir
-    out = os.path.join(output_dir(ctx), "splat.ply")
+    out = os.path.join(output_dir(ctx), f"splat_{tag}.ply" if tag else "splat.ply")
     with torch.no_grad():                                    # back to metres
         params["means"].data *= scale
         params["scales"].data += math.log(scale)
     write_ply(out, params, shift)
     rep = {"views_train": len(train), "views_test": len(test), "gaussians": int(len(params["means"])),
            "iterations": cfg["iters"], "train_seconds": round(train_time, 1),
-           "psnr": psnrs, "ssim": ssims,
+           "psnr": psnrs, "ssim": ssims, "lpips": extra.get("lpips"), "sharpness": extra.get("sharpness"),
            "file": out}
     write_json(os.path.join(d, "report.json"), rep)
     log(f"splat: {rep['gaussians']:,} Gaussians, held-out PSNR {rep['psnr']:.2f} dB, SSIM {rep['ssim']:.3f}, "
+        f"LPIPS {rep['lpips'] if rep['lpips'] is None else round(rep['lpips'], 3)}, sharpness {rep['sharpness']:.2f}, "
         f"trained in {train_time / 60:.1f} min -> {out}")

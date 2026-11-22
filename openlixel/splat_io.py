@@ -159,3 +159,56 @@ def write_spz(path, s, frame="RUB", fractional_bits=12, antialiased=False):
 def ply_to_spz(ply, spz=None, **kw):
     spz = spz or ply[:-4] + ".spz"
     return write_spz(spz, read_ply(ply), **kw)
+
+
+def read_spz(path, frame="RUB"):
+    """Read an SPZ (v2/v3) file into the read_ply dict layout, converted from `frame` (the SPZ
+    convention is RUB; XGRIDS LCC2 tiles are stored in their map frame: pass "RFU") back to our map frame."""
+    from scipy.spatial.transform import Rotation
+    with gzip.open(path, "rb") as fh:
+        raw = fh.read()
+    magic, ver, n, deg, fb, flags, _ = struct.unpack("<IIIBBBB", raw[:16])
+    if magic != 0x5053474E or ver not in (2, 3):
+        raise ValueError(f"not an SPZ v2/v3 file: magic {magic:#x} version {ver}")
+    o = 16
+    def take(k):
+        nonlocal o
+        b = np.frombuffer(raw, np.uint8, k, o); o += k
+        return b
+    p = take(9 * n).reshape(n, 3, 3).astype(np.int32)
+    p = p[..., 0] | (p[..., 1] << 8) | (p[..., 2] << 16)
+    p = np.where(p & 0x800000, p - (1 << 24), p)
+    xyz = p / float(1 << fb)
+    alpha = take(n).astype(np.float64) / 255.0
+    col = (take(3 * n).reshape(n, 3).astype(np.float64) - 127.5) / (0.15 * 255.0)
+    scl = take(3 * n).reshape(n, 3).astype(np.float64) / 16.0 - 10.0
+    if ver == 3:
+        c = take(4 * n).copy().view("<u4").astype(np.int64)
+        il = c >> 30
+        q = np.zeros((n, 4))
+        rest = c.copy()
+        for i in (3, 2, 1, 0):                       # components were packed in ascending order
+            m = il != i
+            mag = (rest & 0x1FF) * (np.sqrt(0.5) / 511.0)
+            neg = (rest >> 9) & 1
+            q[:, i] = np.where(m, np.where(neg == 1, -mag, mag), 0.0)
+            rest = np.where(m, rest >> 10, rest)
+        q[np.arange(n), il] = np.sqrt(np.clip(1 - (q ** 2).sum(1), 0, 1))
+    else:                                            # v2: xyz as signed bytes, w reconstructed
+        r = take(3 * n).reshape(n, 3).astype(np.float64) / 127.5 - 1.0
+        q = np.c_[r, np.sqrt(np.clip(1 - (r ** 2).sum(1), 0, 1))]
+    k = {0: 0, 1: 3, 2: 8, 3: 15}[deg]
+    sh = ((take(k * 3 * n).reshape(n, k, 3).astype(np.float64) - 128.0) / 128.0) if k else np.zeros((n, 0, 3))
+    s = {"xyz": xyz.astype(np.float32), "f_dc": col.astype(np.float32), "f_rest": sh.astype(np.float32),
+         "opacity": np.log(np.clip(alpha, 1e-6, 1 - 1e-6) / np.clip(1 - alpha, 1e-6, None)).astype(np.float32),
+         "scale": scl.astype(np.float32), "rot": q[:, [3, 0, 1, 2]].astype(np.float32)}
+    M = FRAMES[frame]
+    if frame == "RFU":
+        return s
+    out = dict(s)                                    # frame -> map: rotation by M^T
+    out["xyz"] = (s["xyz"].astype(np.float64) @ M).astype(np.float32)
+    qq = (Rotation.from_matrix(M.T) * Rotation.from_quat(q)).as_quat()
+    out["rot"] = qq[:, [3, 0, 1, 2]].astype(np.float32)
+    if k:
+        out["f_rest"] = np.einsum("kj,njc->nkc", sh_rotation(M.T, deg), s["f_rest"]).astype(np.float32)
+    return out

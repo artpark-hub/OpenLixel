@@ -8,6 +8,7 @@
     python -m openlixel publish WORKDIR        web viewer + 3D Tiles + SPZ + USD from WORKDIR/output
     python -m openlixel serve DIR [--port 8000]  serve a published web folder
     python -m openlixel spz SPLAT.ply [-o out.spz]
+    python -m openlixel georef WORKDIR --points gcp.csv --epsg 32643   georeference from control points
     python -m openlixel stages
 """
 import argparse
@@ -55,6 +56,15 @@ def main(argv=None):
     sv.add_argument("dir")
     sv.add_argument("--port", type=int, default=8000)
     sv.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to share on the network")
+
+    gr = sub.add_parser("georef", help="georeference a finished run from surveyed control points")
+    gr.add_argument("work")
+    gr.add_argument("--points", required=True, help="CSV: name,x,y,z (map, from the viewer's Point tool),E,N,H")
+    gr.add_argument("--epsg", type=int, required=True, help="CRS of E,N (e.g. 32643 = UTM 43N)")
+    gr.add_argument("--undulation", type=float, default=0.0, help="geoid undulation (m), for the elevation factor")
+    gr.add_argument("--no-publish", action="store_true")
+    gr.add_argument("--config")
+    gr.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
 
     sz = sub.add_parser("spz", help="convert a 3DGS .ply to .spz")
     sz.add_argument("ply")
@@ -111,6 +121,23 @@ def main(argv=None):
         return 0
 
     cfg = load_config(a.config, a.set)
+
+    if a.cmd == "georef":
+        from .stages import georef as G
+        names, A, B = G.read_control_points(a.points)
+        geo = G.fit_control_points(A, B, a.epsg, a.undulation)
+        print(f"{len(names)} control points -> EPSG:{a.epsg}: RMS {geo['rms_m'] * 100:.1f} cm, "
+              f"heading {geo['yaw_deg']:.3f} deg, grid scale {geo['scale_factor']:.6f}")
+        for n, r in zip(names, geo["residuals_m"]):
+            print(f"  {n:12s} residual dE {r[0] * 100:6.1f}  dN {r[1] * 100:6.1f}  dH {r[2] * 100:6.1f} cm")
+        meta = os.path.join(a.work, "01_ingest", "metadata.json")
+        xbin = json.load(open(meta)).get("xbin", "") if os.path.exists(meta) else ""
+        ctx = Context(xbin, a.work, cfg)
+        G.apply_to_outputs(ctx, geo)
+        if not a.no_publish:
+            from .pipeline import _run_stage
+            _run_stage(xbin, a.work, cfg, sorted(k for k, v in cfg["stages"].items() if v), "publish")
+        return 0
 
     if a.cmd == "publish":
         from .pipeline import _run_stage

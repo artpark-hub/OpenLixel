@@ -81,13 +81,16 @@ def run(ctx):
     cloud = read_las(summary["files"]["map"])
     if geo is not None:
         R, t = np.array(geo["R"]), np.array(geo["t"])
-        cloud["xyz"] = (cloud["xyz"] - t) @ R                    # inverse of x -> R x + t
+        cloud["xyz"] = (cloud["xyz"] - t) @ np.linalg.inv(R).T   # inverse of x -> R x + t (R may include scale)
     xyz = cloud["xyz"]
     lo, hi = xyz.min(0), xyz.max(0)
     centre = (lo + hi) / 2
     scene = {"name": cfg.get("title") or os.path.basename(os.path.normpath(ctx.work)),
              "points": int(len(xyz)), "bbox": [lo.tolist(), hi.tolist()], "layers": {},
              "georef": None, "stats": {}}
+    scene["view_bbox"] = [np.percentile(xyz, 0.5, 0).tolist(), np.percentile(xyz, 99.5, 0).tolist()]   # ignores stray points
+    gnd = cloud["cls"] == 2 if "cls" in cloud else None
+    scene["floor_z"] = float(np.median(xyz[gnd, 2]) if gnd is not None and gnd.sum() > 1000 else np.percentile(xyz[:, 2], 2))
     if geo is not None:
         scene["georef"] = {"epsg": geo["epsg"], "R": geo["R"], "t": geo["t"], "rms_m": geo.get("rms_m")}
     for k in ("slam", "colorize"):
@@ -150,7 +153,7 @@ def run(ctx):
         tr = Trajectory.load_tum(tp)
         p = tr.p
         if geo is not None:
-            p = (p - np.array(geo["t"])) @ np.array(geo["R"])
+            p = (p - np.array(geo["t"])) @ np.linalg.inv(np.array(geo["R"])).T
         step = max(1, len(p) // cfg["trajectory_points"])
         scene["layers"]["trajectory"] = {"points": np.round(p[::step], 3).tolist(),
                                          "length_m": float(np.linalg.norm(np.diff(p, axis=0), axis=1).sum())}

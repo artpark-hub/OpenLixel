@@ -84,14 +84,29 @@
     <h2>Measure</h2>
     <div class="btns">
       <button id="t-dist">Distance</button><button id="t-height">Height</button>
-      <button id="t-point">Point</button><button id="t-clear">Clear</button>
+      <button id="t-point">Point</button><button id="t-area">Area</button>
+      <button id="t-clear" style="grid-column: span 2">Clear measurements</button>
+    </div>
+  </section>
+  <section id="sec-clip">
+    <h2>Clip box</h2>
+    <div class="row"><label><input type="checkbox" id="k-on"> Clip to box</label></div>
+    <div id="k-ranges" style="display:none">
+      <div class="row"><span>Height min</span><input type="range" id="k-z0" min="0" max="1000" value="0"></div>
+      <div class="row"><span>Height max</span><input type="range" id="k-z1" min="0" max="1000" value="1000"></div>
+      <div class="row"><span>X min</span><input type="range" id="k-x0" min="0" max="1000" value="0"></div>
+      <div class="row"><span>X max</span><input type="range" id="k-x1" min="0" max="1000" value="1000"></div>
+      <div class="row"><span>Y min</span><input type="range" id="k-y0" min="0" max="1000" value="0"></div>
+      <div class="row"><span>Y max</span><input type="range" id="k-y1" min="0" max="1000" value="1000"></div>
+      <div class="btns"><button id="k-plan">Floor-plan slice</button><button id="k-reset">Reset</button></div>
+      <p class="meta" id="k-info" style="margin:6px 0 0"></p>
     </div>
   </section>
   <section>
     <h2>View</h2>
     <div class="btns"><button id="v-fit">Fit</button><button id="v-top">Top</button>
       <button id="v-link" style="grid-column: span 2">Copy link to this view</button></div>
-    <p id="help">Drag to orbit · right-drag to pan · scroll to zoom · double-click to orbit around a point · Esc cancels a measurement</p>
+    <p id="help">Drag to orbit · right-drag to pan · scroll to zoom · double-click to orbit around a point · Area: click corners, Enter or double-click to close · Esc cancels</p>
   </section>
 </div>
 <div id="readout" class="panel"></div>

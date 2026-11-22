@@ -1,6 +1,7 @@
 """Pipeline runner: a dependency-aware scheduler. Stages run as soon as everything they
 read is finished, several at a time (separate processes sharing the GPU), with resumable
-per-stage output folders."""
+per-stage output folders. With several GPUs (e.g. `qsub -l ...:ngpus=4`) each running
+stage gets its own GPU."""
 import hashlib
 import importlib
 import json
@@ -120,7 +121,22 @@ def _run_stage(xbin, work, cfg, active, name):
     open(marker, "w").write(_fingerprint(ctx, name))
 
 
-def _child(xbin, work, cfg, active, name):
+def _gpu_ids():
+    """GPUs this job may use: CUDA_VISIBLE_DEVICES (set by PBS/Slurm), else all GPUs on the node."""
+    v = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if v is not None:
+        return [g.strip() for g in v.split(",") if g.strip() and g.strip() != "-1"]
+    try:
+        import subprocess
+        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=20).stdout
+        return [str(i) for i, line in enumerate(out.splitlines()) if line.startswith("GPU")]
+    except Exception:
+        return []
+
+
+def _child(xbin, work, cfg, active, name, gpu=None):
+    if gpu is not None:                     # before anything imports torch / starts a container
+        os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     try:
         _run_stage(xbin, work, cfg, active, name)
     except Exception:
@@ -134,7 +150,11 @@ def run_pipeline(ctx, only=None, force=(), until=None):
     ctx.active |= set(enabled)
     en = set(enabled)
     par = max(1, int(ctx.cfg.get("parallel", 3)))
-    log(f"work dir {ctx.work}")
+    gpus = _gpu_ids() if str(ctx.cfg.get("device", "auto")) != "cpu" else []
+    if len(gpus) > 1 and par > 1:
+        par = max(par, min(len(gpus), 5))   # one stage per GPU; more than 5 are never ready at once
+    load = {g: 0 for g in gpus}
+    log(f"work dir {ctx.work}" + (f"  ({len(gpus)} GPUs)" if len(gpus) > 1 else ""))
     log("stages: " + " -> ".join(enabled) + (f"  (up to {par} in parallel)" if par > 1 else ""))
     os.environ["OPENLIXEL_T0"] = str(__import__("openlixel.util", fromlist=["_T0"])._T0)
     spawn = mp.get_context("spawn")
@@ -174,14 +194,20 @@ def run_pipeline(ctx, only=None, force=(), until=None):
                 report[name] = f"{time.time() - t0:.1f}s"
                 log(f"== {name} done in {time.time() - t0:.1f}s")
             else:
-                p = spawn.Process(target=_child, args=(ctx.xbin, ctx.work, ctx.cfg, sorted(ctx.active), name))
+                gpu = min(load, key=load.get) if len(load) > 1 else None
+                if gpu is not None:
+                    load[gpu] += 1
+                    log(f"   {name} -> GPU {gpu}")
+                p = spawn.Process(target=_child, args=(ctx.xbin, ctx.work, ctx.cfg, sorted(ctx.active), name, gpu))
                 p.start()
-                running[name] = (p, time.time())
-        for name, (p, t0) in list(running.items()):
+                running[name] = (p, time.time(), gpu)
+        for name, (p, t0, gpu) in list(running.items()):
             if p.is_alive():
                 continue
             p.join()
             del running[name]
+            if gpu is not None:
+                load[gpu] -= 1
             if p.exitcode == 0:
                 done.add(name)
                 report[name] = f"{time.time() - t0:.1f}s"

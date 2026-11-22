@@ -151,9 +151,25 @@ from the coloured lidar map, and writes a standard 3DGS `.ply` (SuperSplat and o
 | industrial hall, 395 m | 23.9 dB / 0.78 | 1.2 M | 5.7 min |
 
 Standard 3DGS densification beat gsplat's MCMC strategy here: MCMC relocation pulled
-Gaussians off the lidar surfaces and quality fell during training. Known limits: floor
-texture near the camera is soft (the lidar barely sees the floor there) and distant regions
-are blurrier. A Lixel Studio LCC export of the same scan would allow a direct comparison.
+Gaussians off the lidar surfaces and quality fell during training.
+
+**vs XGRIDS.** The same lab scan was also trained in XGRIDS LCC Studio / CyberColor 2.7
+and exported as LCC2 + SPZ. Both splats were rendered from the 431 views held out from our
+training, then scored against the real photos. Each render was registered to its photo
+first, so camera-calibration differences don't decide the result.
+
+| bsse_lab, 431 held-out views | OpenLixel | XGRIDS |
+|---|---|---|
+| Training time / Gaussians | **6 min** / 1.24 M | 90 min / 3.69 M |
+| LPIPS (perceptual, lower is better) | 0.305 | **0.223** |
+| Sharpness (render detail ÷ photo detail) | 0.26 | **0.51** |
+| SSIM / PSNR (registered) | 0.830 / **24.7 dB** | **0.832** / 23.4 dB |
+
+XGRIDS' splat is visibly sharper: fine texture, labels, cables. Ours is smoother, which is
+why it still wins on PSNR, a metric that rewards blur. One caveat favours XGRIDS: it most
+likely trained on these same frames, which were held out for ours. One goes the other way:
+its export has no view-dependent colour (SH degree 0). See the roadmap for what we're
+changing.
 
 ### Trajectory accuracy vs Lixel Studio
 
@@ -249,6 +265,10 @@ export. The critical path is now ingest → SLAM → map chain → colour → ex
 
 <sub>*with multi-view blending before caching. `--set parallel=1` restores one-stage-at-a-time execution (useful on small GPUs); everything also runs with `--device cpu`.</sub>
 
+**Several GPUs:** stages that run at the same time each get their own GPU. The PBS job asks
+for 4 GPUs by default. `jobs/submit_batch.sh` submits one job per scan, so a batch of scans
+spreads over every free GPU on the cluster.
+
 ## Share and interoperate
 
 <img src="docs/media/viewer.jpg" alt="OpenLixel web viewer showing the industrial hall point cloud with a height measurement">
@@ -270,8 +290,9 @@ turns `output/` into shareable files:
 
 **Web viewer:** streams the full point cloud with level of detail. Colour by RGB, intensity,
 height or class. Shows the Gaussian splat ([Spark](https://sparkjs.dev)), mesh and scan
-path. Measures distance, height difference and point coordinates (in EPSG coordinates when
-georeferenced). *Copy link* saves the current view and layers in the URL. All libraries are
+path. Measures distance, height difference, area (surface and plan) and point coordinates
+(in EPSG coordinates when georeferenced). A **clip box** cuts sections, and *Floor-plan
+slice* shows a 1.0–1.6 m cut from above. *Copy link* saves the current view and layers in the URL. All libraries are
 vendored, so the folder works offline and on intranets. Publishing the 395 m hall (27.7 M
 points → 1,718 tiles, splat, mesh, USD) takes about 1.5 min on CPU.
 
@@ -306,10 +327,13 @@ imports PLY and SPZ, so OpenLixel writes those instead.
 * **Surface thickness:** Studio still has thinner walls (4.7 vs 6.5 mm weighted). Edge-aware
   smoothing (`--set denoise.preset=sharp`) gets to 5.4 mm and a 3.9 mm floor, at a small cost
   in shape fidelity, so it is optional.
-* **Georeferencing** is verified only on synthetic RTK fixes; none of the test scans had GNSS.
+* **Georeferencing** is verified only on synthetic RTK fixes and synthetic control points;
+  none of the test scans had GNSS.
+* **Splat sharpness** trails XGRIDS (see above). We train at about half the camera's native
+  resolution, with a third of the Gaussians and 6 minutes of training.
 * **Ground classification** depends on the lidar seeing the floor (weak in small rooms).
-* **Not implemented:** a desktop editing GUI (cropping, classifying, control points), area and
-  volume tools, and the native LCC format (see above). For editing, use CloudCompare (point
+* **Not implemented:** a desktop editing GUI (cropping and classifying edits saved back to the
+  map), volume tools, and the native LCC format (see above). For editing, use CloudCompare (point
   clouds) and SuperSplat (splats); both open our outputs directly.
 * **Large web meshes** are decimated to 1.2 M triangles for the browser
   (`publish.web_mesh_faces`); USD and `mesh.ply` keep the full mesh.
@@ -330,6 +354,9 @@ env/bin/python -m openlixel report work                                         
 env/bin/python -m openlixel publish work                                        # (re)build web viewer, 3D Tiles, SPZ, USD
 env/bin/python -m openlixel serve work --host 0.0.0.0                           # share the viewer on your network
 env/bin/python -m openlixel spz splat.ply                                       # convert any 3DGS .ply to .spz
+env/bin/python -m openlixel georef work --points gcp.csv --epsg 32643           # georeference from control points
+jobs/submit_batch.sh /data/work a/scan.xbin b/scan.xbin -- --extras --splat     # many scans at once (PBS)
+env/bin/python -m pytest tests -q                                               # format / georef tests
 ```
 
 All settings and defaults live in [`openlixel/config.py`](openlixel/config.py); override with
@@ -347,7 +374,11 @@ LAS classes: 1 unclassified, 2 ground (noise is dropped by default).
 **Georeferencing**: if the scan folder has the K1's `project_data/gnss.csv`, RTK-fixed records
 are matched to the antenna position on the trajectory (lever arm from `extrinsic_rtk.yaml`)
 and the map is written in UTM (zone chosen automatically, or `georef.crs_epsg`) with the CRS
-embedded. Verified on synthetic fixes from a real 395 m trajectory (1.5 cm noise, 5 %
+embedded. The fit includes the projection's scale at the site (UTM grid metres differ from
+ground metres by up to ~1000 ppm). Without RTK, use `openlixel georef WORK --points gcp.csv
+--epsg N` with surveyed control points. The CSV columns are `name,x,y,z,E,N,H`, with `x,y,z`
+read off the web viewer's Point tool. It reports per-point residuals and re-georeferences
+the finished outputs in place. Verified on synthetic fixes from a real 395 m trajectory (1.5 cm noise, 5 %
 multipath outliers): heading error 0.004°, worst position error 0.7 cm. Not yet tried on
 real RTK data.
 

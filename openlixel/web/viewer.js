@@ -31,6 +31,7 @@ let bboxCentre = new THREE.Vector3(), bboxSize = 10;
 // One shared shader for every tile: colour by RGB / intensity / height / class.
 const pointMat = new THREE.ShaderMaterial({
   vertexColors: true,
+  clipping: true,
   uniforms: {
     uSize: { value: 2.0 }, uMode: { value: 0 }, uZ: { value: new THREE.Vector2(0, 3) },
     uI: { value: new THREE.Vector2(0, 65535) },
@@ -39,6 +40,7 @@ const pointMat = new THREE.ShaderMaterial({
     uniform float uSize; uniform int uMode; uniform vec2 uZ; uniform vec2 uI;
     attribute float intensity; attribute float cls;
     varying vec3 vC;
+    #include <clipping_planes_pars_vertex>
     vec3 turbo(float x) {            // polynomial fit of the Turbo colormap (Google, Apache-2.0)
       x = clamp(x, 0.0, 1.0);
       vec4 v4 = vec4(1.0, x, x * x, x * x * x); vec2 v2 = v4.zw * v4.z;
@@ -58,7 +60,9 @@ const pointMat = new THREE.ShaderMaterial({
     }
     void main() {
       vec4 wp = modelMatrix * vec4(position, 1.0);
-      gl_Position = projectionMatrix * viewMatrix * wp;
+      vec4 mvPosition = viewMatrix * wp;
+      gl_Position = projectionMatrix * mvPosition;
+      #include <clipping_planes_vertex>
       gl_PointSize = uSize;
       if (uMode == 0) vC = color;
       else if (uMode == 1) vC = vec3(pow(clamp((intensity - uI.x) / max(uI.y - uI.x, 1.0), 0.0, 1.0), 0.75));
@@ -67,7 +71,9 @@ const pointMat = new THREE.ShaderMaterial({
     }`,
   fragmentShader: /* glsl */ `
     varying vec3 vC;
+    #include <clipping_planes_pars_fragment>
     void main() {
+      #include <clipping_planes_fragment>
       vec2 c = gl_PointCoord - 0.5;
       if (dot(c, c) > 0.25) discard;
       gl_FragColor = vec4(vC, 1.0);       // colours are sRGB already: written as-is
@@ -128,6 +134,7 @@ async function loadMesh(L) {
     o.material = new THREE.MeshBasicMaterial({ vertexColors: !!col, color: col ? 0xffffff : 0xb8c0cc, side: THREE.DoubleSide });
   });
   scene.add(mesh);
+  updateClip();
 }
 
 function loadTrajectory(L) {
@@ -162,8 +169,9 @@ function pick(ev) {
   if (tiles) objs.push(tiles.group);
   if (mesh && mesh.visible) objs.push(mesh);
   const hits = raycaster.intersectObjects(objs, true);
-  // nearest along the ray among points close to it (point hits are sorted by distance)
-  return hits.length ? hits[0].point.clone() : null;
+  // nearest along the ray among points close to it (sorted by distance), skipping clipped ones
+  for (const h of hits) if (insideClip(h.point)) return h.point.clone();
+  return null;
 }
 
 const measures = new THREE.Group();
@@ -203,13 +211,39 @@ function readout(html) {
   r.innerHTML = html;
   r.style.display = "block";
 }
+let poly = [], polyLine = null;
+function polyPreview() {
+  if (polyLine) { polyLine.geometry.dispose(); measures.remove(polyLine); polyLine = null; }
+  if (poly.length > 1) { polyLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(poly), lineMat); polyLine.renderOrder = 10; measures.add(polyLine); }
+}
+function closePolygon() {
+  if (poly.length < 3) return;
+  // vector area (Newell) of the 3D polygon = surface area; plan area = its |z| component
+  const n = new THREE.Vector3(), c = new THREE.Vector3();
+  let per = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    n.x += (a.y - b.y) * (a.z + b.z); n.y += (a.z - b.z) * (a.x + b.x); n.z += (a.x - b.x) * (a.y + b.y);
+    per += a.distanceTo(b); c.add(a);
+  }
+  const area = n.length() / 2, plan = Math.abs(n.z) / 2;
+  c.multiplyScalar(1 / poly.length);
+  if (polyLine) { polyLine.geometry.dispose(); measures.remove(polyLine); polyLine = null; }
+  addLine([...poly, poly[0]]);
+  addLabel(c, `${area.toFixed(2)} m²`);
+  readout(`<b>Area</b> ${area.toFixed(3)} m²<br>plan (horizontal) ${plan.toFixed(3)} m² · perimeter ${per.toFixed(2)} m · ${poly.length} corners`);
+  poly = [];
+}
 function setTool(t) {
+  if (tool === "area" && poly.length >= 3) closePolygon();
+  poly = []; polyPreview();
   tool = tool === t ? null : t;
   pending = null;
-  for (const id of ["t-dist", "t-height", "t-point"]) $(id).classList.toggle("on", tool && id === "t-" + tool);
+  for (const id of ["t-dist", "t-height", "t-point", "t-area"]) $(id).classList.toggle("on", tool && id === "t-" + tool);
   renderer.domElement.style.cursor = tool ? "crosshair" : "";
 }
 function onPick(p) {
+  if (tool === "area") { poly.push(p); addMarker(p); polyPreview(); return; }
   if (tool === "point") {
     addMarker(p);
     addLabel(p, `z ${p.z.toFixed(3)}`);
@@ -237,6 +271,7 @@ function clearMeasures() {
   for (const l of labels) l.el.remove();
   labels.length = 0;
   pending = null;
+  poly = []; polyLine = null;
   $("readout").style.display = "none";
 }
 
@@ -249,6 +284,7 @@ renderer.domElement.addEventListener("pointerup", (e) => {
   else status.textContent = "no surface under the cursor";
 });
 renderer.domElement.addEventListener("dblclick", (e) => {
+  if (tool === "area") { closePolygon(); return; }
   const p = pick(e);
   if (!p) return;
   const off = camera.position.clone().sub(controls.target);
@@ -256,10 +292,50 @@ renderer.domElement.addEventListener("dblclick", (e) => {
   camera.position.copy(p).add(off.multiplyScalar(0.6));
 });
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { pending = null; setTool(null); }
+  if (e.key === "Escape") { pending = null; poly = []; setTool(null); }
+  if (e.key === "Enter" && tool === "area") closePolygon();
   if (e.key === "f") fit();
   if (e.key === "t") fit(true);
 });
+
+// ---------------------------------------------------------------- clip box
+renderer.localClippingEnabled = true;
+const clip = { on: false, lo: new THREE.Vector3(), hi: new THREE.Vector3() };
+const clipPlanes = [0, 1, 2, 3, 4, 5].map(() => new THREE.Plane());
+function insideClip(p) {
+  if (!clip.on) return true;
+  return p.x >= clip.lo.x && p.x <= clip.hi.x && p.y >= clip.lo.y && p.y <= clip.hi.y && p.z >= clip.lo.z && p.z <= clip.hi.z;
+}
+function updateClip() {
+  const [lo, hi] = S.bbox;
+  const f = (id, a, b) => a + (b - a) * (+$(id).value / 1000);
+  clip.on = $("k-on").checked;
+  $("k-ranges").style.display = clip.on ? "block" : "none";
+  clip.lo.set(f("k-x0", lo[0], hi[0]), f("k-y0", lo[1], hi[1]), f("k-z0", lo[2], hi[2]));
+  clip.hi.set(f("k-x1", lo[0], hi[0]), f("k-y1", lo[1], hi[1]), f("k-z1", lo[2], hi[2]));
+  const L = clip.lo, H = clip.hi;   // keep points with n.p + d >= 0
+  clipPlanes[0].set(new THREE.Vector3(1, 0, 0), -L.x); clipPlanes[1].set(new THREE.Vector3(-1, 0, 0), H.x);
+  clipPlanes[2].set(new THREE.Vector3(0, 1, 0), -L.y); clipPlanes[3].set(new THREE.Vector3(0, -1, 0), H.y);
+  clipPlanes[4].set(new THREE.Vector3(0, 0, 1), -L.z); clipPlanes[5].set(new THREE.Vector3(0, 0, -1), H.z);
+  const planes = clip.on ? clipPlanes : [];
+  pointMat.clippingPlanes = planes;
+  if (mesh) mesh.traverse((o) => { if (o.isMesh) o.material.clippingPlanes = planes; });
+  $("k-info").textContent = clip.on ? `height ${L.z.toFixed(2)} – ${H.z.toFixed(2)} m` +
+    (splat && splat.visible ? " · splats are not clipped" : "") : "";
+}
+for (const id of ["k-on", "k-z0", "k-z1", "k-x0", "k-x1", "k-y0", "k-y1"]) $(id).addEventListener("input", updateClip);
+$("k-reset").onclick = () => {
+  for (const [id, v] of [["k-z0", 0], ["k-z1", 1000], ["k-x0", 0], ["k-x1", 1000], ["k-y0", 0], ["k-y1", 1000]]) $(id).value = v;
+  updateClip();
+};
+$("k-plan").onclick = () => {
+  // a 1.0-1.6 m slice above the floor (5th height percentile ~ floor) seen from the top: a floor plan
+  const [lo, hi] = S.bbox, span = hi[2] - lo[2], floor = S.floor_z ?? lo[2];
+  $("k-z0").value = Math.round(((floor + 1.0 - lo[2]) / span) * 1000);
+  $("k-z1").value = Math.round(((floor + 1.6 - lo[2]) / span) * 1000);
+  updateClip();
+  fit(true);
+};
 
 // ---------------------------------------------------------------- UI wiring
 function fmtCount(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : String(n); }
@@ -270,6 +346,7 @@ $("c-detail").addEventListener("input", (e) => { if (tiles) tiles.errorTarget = 
 $("t-dist").onclick = () => setTool("dist");
 $("t-height").onclick = () => setTool("height");
 $("t-point").onclick = () => setTool("point");
+$("t-area").onclick = () => setTool("area");
 $("t-clear").onclick = clearMeasures;
 $("v-fit").onclick = () => fit();
 $("v-top").onclick = () => fit(true);
@@ -313,7 +390,7 @@ async function main() {
   S = await (await fetch("data/scene.json")).json();
   document.title = S.name + " · OpenLixel";
   $("name").textContent = S.name;
-  const [lo, hi] = S.bbox;
+  const [lo, hi] = S.view_bbox || S.bbox;
   bboxCentre.set((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
   bboxSize = Math.max(hi[0] - lo[0], hi[1] - lo[1], 1);
   // height ramp over the robust vertical range of the map
