@@ -115,10 +115,124 @@ class Views:
     def __len__(self):
         return len(self.rgb)
 
+    packed = True
+
+    def cam_args(self, i, dev):
+        return {"Ks": self.K.to(dev)[None]}
+
     def get(self, i, dev):
         import torch
         return (self.rgb[i].to(dev, non_blocking=True).float() / 255.0, self.mask[i].to(dev, non_blocking=True),
                 torch.as_tensor(self.T_cw[i], device=dev))
+
+
+class FisheyeViews:
+    """The fisheye photos at (area-downscaled) native resolution and full field of view.
+
+    fisheye_mode "equidistant" (default): each photo is remapped once to an exact equidistant
+    fisheye (r = f * theta) with the same focal length - a near-identity warp, as the K1's
+    Kannala-Brandt terms are small - and rendered with gsplat's differentiable fisheye camera,
+    so standard densification works. "ut": the original Kannala-Brandt photos rendered through
+    3DGUT (no 2D gradients: needs strategy=mcmc)."""
+
+    def __init__(self, ctx, cfg, traj, dev):
+        import cv2
+        import torch
+        import torch.nn.functional as F
+        from .colorize import _decode, image_source, load_masks, seg_mask_path
+        from .sfm import PoseCorrector
+        scan = ctx.scan()
+        cams = {c["name"]: c for c in scan.cal.cameras}
+        masks = load_masks(ctx, scan.cal.cameras)
+        poses = PoseCorrector(ctx, traj, cams)
+        sc = float(cfg.get("fisheye_scale", 0.5))
+        self.eval3d = bool(cfg.get("fisheye_eval3d", False))
+        self.mode = cfg.get("fisheye_mode", "equidistant")
+        self.packed = self.mode != "ut"
+        self.cam_names, self.Ks, self.Ds = [], [], []
+        lim = {}
+        for cname, c in cams.items():
+            fx, fy, cx, cy = c["K"]
+            K = np.array([[fx * sc, 0, (cx + 0.5) * sc], [0, fy * sc, (cy + 0.5) * sc], [0, 0, 1]], np.float32)
+            self.cam_names.append(cname); self.Ks.append(K); self.Ds.append(np.asarray(c["D"], np.float32))
+            th = np.radians(cfg["max_theta_deg"]); k1, k2, k3, k4 = c["D"]
+            th2 = th * th
+            lim[cname] = th * (1 + th2 * (k1 + th2 * (k2 + th2 * (k3 + th2 * k4))))      # max distorted radius
+        self.W = int(round(next(iter(cams.values()))["width"] * sc))
+        self.H = int(round(next(iter(cams.values()))["height"] * sc))
+        u, v = np.meshgrid(np.arange(self.W) + 0.5, np.arange(self.H) + 0.5)
+        grids = {}
+        if self.mode == "equidistant":
+            for ci, cname in enumerate(self.cam_names):
+                K = self.Ks[ci]
+                x, y = (u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1]
+                th = np.hypot(x, y)                                   # equidistant: radius = theta
+                k1, k2, k3, k4 = self.Ds[ci]
+                t2 = th * th
+                td = th * (1 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
+                sc_r = np.where(th > 1e-9, td / np.maximum(th, 1e-9), 1.0)
+                # source pixel centre in the area-downscaled original (gsplat convention: +0.5)
+                us, vs = x * sc_r * K[0, 0] + K[0, 2] - 0.5, y * sc_r * K[1, 1] + K[1, 2] - 0.5
+                g = np.stack([us / (self.W - 1) * 2 - 1, vs / (self.H - 1) * 2 - 1], -1)[None]
+                grids[cname] = torch.as_tensor(g, dtype=torch.float32, device=dev)
+                lim[cname] = np.radians(cfg["max_theta_deg"])          # undistorted radius limit
+        imgs = scan.images()
+        self.rgb, self.mask, self.T_cw, self.keys, self.cam = [], [], [], [], []
+        for ci, cname in enumerate(self.cam_names):
+            if cname not in imgs:
+                continue
+            K = self.Ks[ci]
+            rd = np.hypot((u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1])
+            fov = torch.as_tensor(rd < lim[cname], device=dev)
+            mfull = torch.as_tensor(masks[cname], device=dev).float()[None, None]
+            mlens = F.interpolate(mfull, size=(self.H, self.W), mode="area")
+            if cname in grids:
+                mlens = F.grid_sample(mlens, grids[cname], mode="bilinear", align_corners=True)
+            mlens = mlens[0, 0] > 0.99
+            ts, fs = imgs[cname]
+            for t, fpath in list(zip(ts, fs))[::cfg["every"]]:
+                if not traj.t[0] <= t <= traj.t[-1]:
+                    continue
+                key = f"{cname}/{os.path.basename(fpath)}"
+                img = _decode(image_source(ctx, cname, fpath), dev).float()[None]
+                img = F.interpolate(img, size=(self.H, self.W), mode="area")
+                if cname in grids:
+                    img = F.grid_sample(img, grids[cname], mode="bilinear", align_corners=True)
+                img = img[0]
+                m = mlens & fov
+                sp = seg_mask_path(ctx, cname, fpath)
+                if sp is not None:
+                    seg = cv2.resize((cv2.imread(sp, cv2.IMREAD_GRAYSCALE) > 127).astype(np.uint8), (self.W, self.H),
+                                     interpolation=cv2.INTER_NEAREST)
+                    segt = torch.as_tensor(seg, device=dev).float()[None, None]
+                    if cname in grids:
+                        segt = F.grid_sample(segt, grids[cname], mode="nearest", align_corners=True)
+                    m = m & ~(segt[0, 0] > 0)
+                self.rgb.append(img.permute(1, 2, 0).round().clamp(0, 255).byte().cpu())
+                self.mask.append(m.cpu())
+                self.T_cw.append(np.linalg.inv(poses.T_world_cam(cname, t, key)).astype(np.float32))
+                self.keys.append(f"{key}#0")
+                self.cam.append(ci)
+        self.T_cw = np.stack(self.T_cw)
+        self.K = torch.as_tensor(self.Ks[0])                  # (for code that expects one K)
+        log(f"  {len(self.rgb)} fisheye training views ({self.W}x{self.H}, up to {cfg['max_theta_deg']} deg off-axis)")
+
+    def __len__(self):
+        return len(self.rgb)
+
+    def get(self, i, dev):
+        import torch
+        return (self.rgb[i].to(dev, non_blocking=True).float() / 255.0, self.mask[i].to(dev, non_blocking=True),
+                torch.as_tensor(self.T_cw[i], device=dev))
+
+    def cam_args(self, i, dev):
+        import torch
+        c = self.cam[i]
+        if self.mode != "ut":
+            return {"Ks": torch.as_tensor(self.Ks[c], device=dev)[None], "camera_model": "fisheye"}
+        return {"Ks": torch.as_tensor(self.Ks[c], device=dev)[None], "camera_model": "fisheye",
+                "radial_coeffs": torch.as_tensor(self.Ds[c], device=dev)[None], "with_ut": True,
+                "with_eval3d": self.eval3d}
 
 
 def init_gaussians(ctx, cfg, dev):
@@ -202,7 +316,7 @@ def run(ctx):
     torch.manual_seed(0)
     traj = trajectory_for(ctx)
     t0 = time.time()
-    views = Views(ctx, cfg, traj, dev)
+    views = (FisheyeViews if cfg.get("camera", "pinhole") == "fisheye" else Views)(ctx, cfg, traj, dev)
     log(f"  views prepared in {time.time() - t0:.0f}s")
     params, shift = init_gaussians(ctx, cfg, dev)
     T_shift = np.eye(4, dtype=np.float32)
@@ -244,7 +358,8 @@ def run(ctx):
     # averages the photos into a blurred splat
     frame_of = {}
     fidx = np.array([frame_of.setdefault(k.rsplit("#", 1)[0], len(frame_of)) for k in views.keys])
-    rv = np.stack([view_rotations(cfg["view_yaws_deg"])[int(k.rsplit("#", 1)[1])] for k in views.keys])
+    rv = np.stack([np.eye(3) if isinstance(views, FisheyeViews) else
+                   view_rotations(cfg["view_yaws_deg"])[int(k.rsplit("#", 1)[1])] for k in views.keys])
     Rv = torch.as_tensor(rv, dtype=torch.float32, device=dev)
     pose_on = bool(cfg.get("pose_opt", False))
     dpose = torch.nn.Parameter(torch.zeros(len(frame_of), 6, device=dev))
@@ -284,9 +399,9 @@ def run(ctx):
             for i in idx:
                 gt, mask, T_cw = views.get(i, dev)
                 img, _, _ = rasterization(params["means"], params["quats"], torch.exp(params["scales"]),
-                                          torch.sigmoid(params["opacities"]), colors, T_cw[None], K,
-                                          views.W, views.H, sh_degree=cfg["sh_degree"], packed=True,
-                                          near_plane=0.05 / scale)
+                                          torch.sigmoid(params["opacities"]), colors, T_cw[None],
+                                          width=views.W, height=views.H, sh_degree=cfg["sh_degree"],
+                                          packed=views.packed, near_plane=0.05 / scale, **views.cam_args(i, dev))
                 img = img[0].clamp(0, 1)
                 P, G = img[mask], gt[mask]
                 Xa = torch.cat([P, torch.ones(len(P), 1, device=dev)], 1)
@@ -317,14 +432,28 @@ def run(ctx):
     for it in range(cfg["iters"]):
         i = int(train[rng.integers(len(train))])
         gt, mask, T_cw = views.get(i, dev)
-        T_cw = corrected(i, T_cw)
+        means, quats = params["means"], params["quats"]
+        if pose_on and it >= cfg.get("pose_start", 500):
+            # equivalent to correcting the camera, but done by moving the Gaussians with
+            # G = T_cw^-1 M T_cw and rendering from the original camera: the pose gradient then
+            # comes from a parallel sum over Gaussians instead of gsplat's per-Gaussian atomic
+            # accumulation into one view matrix (10x slower)
+            G = torch.linalg.inv(T_cw) @ corrected(i, T_cw)
+            means = means @ G[:3, :3].T + G[:3, 3]
+            w = 0.5 * torch.stack([G[2, 1] - G[1, 2], G[0, 2] - G[2, 0], G[1, 0] - G[0, 1]])
+            qg = torch.cat([torch.ones(1, device=dev), 0.5 * w])
+            qg = qg / qg.norm()
+            a0, a1, a2, a3 = qg
+            b0, b1, b2, b3 = quats.unbind(-1)
+            quats = torch.stack([a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3, a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2,
+                                 a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1, a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0], -1)
         sh_deg = min(cfg["sh_degree"], it // 1000)
         colors = torch.cat([params["sh0"], params["shN"]], 1)
-        img, alpha, info = rasterization(params["means"], params["quats"], torch.exp(params["scales"]),
-                                         torch.sigmoid(params["opacities"]), colors, T_cw[None], K,
-                                         views.W, views.H, sh_degree=sh_deg, packed=True,
-                                         absgrad=cfg.get("absgrad", False),
-                                         near_plane=0.05 / scale)
+        img, alpha, info = rasterization(means, quats, torch.exp(params["scales"]),
+                                         torch.sigmoid(params["opacities"]), colors, T_cw[None],
+                                         width=views.W, height=views.H, sh_degree=sh_deg, packed=views.packed,
+                                         absgrad=cfg.get("absgrad", False), near_plane=0.05 / scale,
+                                         **views.cam_args(i, dev))
         img = img[0]
         A = (aff[i, :9] + eye).view(3, 3)
         if cfg.get("affine", True):
@@ -351,7 +480,7 @@ def run(ctx):
         if use_mcmc:
             strategy.step_post_backward(params, opt, state, it, info, lr=sched.get_last_lr()[0])
         else:
-            strategy.step_post_backward(params, opt, state, it, info, packed=True)
+            strategy.step_post_backward(params, opt, state, it, info, packed=views.packed)
         with torch.no_grad():
             # keep every Gaussian a sane size: a few huge ones (or ones right in front of a camera)
             # cover thousands of tiles and overflow the rasteriser's intersection buffers

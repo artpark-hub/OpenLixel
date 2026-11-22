@@ -24,6 +24,7 @@ controls.dampingFactor = 0.12;
 controls.screenSpacePanning = true;
 
 let S = null;            // scene.json
+let sparkMod = null, splatClip = null;   // Spark module, SplatEdit hiding splats outside the clip box
 let tiles = null, splat = null, mesh = null, traj = null;
 let bboxCentre = new THREE.Vector3(), bboxSize = 10;
 
@@ -106,12 +107,16 @@ async function loadPointCloud(L) {
 
 async function loadSplat(L) {
   status.textContent = "loading Gaussian splat…";
-  const { SparkRenderer, SplatMesh } = await import("@sparkjsdev/spark");
+  sparkMod = await import("@sparkjsdev/spark");
+  const { SparkRenderer, SplatMesh } = sparkMod;
   scene.add(new SparkRenderer({ renderer }));
-  splat = new SplatMesh({ url: L.url });
+  // lod: Spark builds a level-of-detail tree in a worker and renders within a splat budget,
+  // so large splats stay interactive (the file itself is still downloaded once)
+  splat = new SplatMesh({ url: L.url, lod: true });
   splat.rotation.x = Math.PI / 2;           // SPZ is Right-Up-Back (y up) -> our z-up map frame
   scene.add(splat);
   await splat.initialized;
+  updateClip();
 }
 
 async function loadMesh(L) {
@@ -339,8 +344,21 @@ function updateClip() {
   const planes = clip.on ? clipPlanes : [];
   pointMat.clippingPlanes = planes;
   if (mesh) mesh.traverse((o) => { if (o.isMesh) o.material.clippingPlanes = planes; });
+  if (sparkMod && splat) {          // splats: a Spark SDF edit makes everything outside the box transparent
+    if (!splatClip) {
+      const { SplatEdit, SplatEditSdf, SplatEditSdfType, SplatEditRgbaBlendMode } = sparkMod;
+      splatClip = new SplatEdit({ rgbaBlendMode: SplatEditRgbaBlendMode.MULTIPLY, softEdge: 0.0 });
+      splatClip.box = new SplatEditSdf({ type: SplatEditSdfType.BOX, invert: true, opacity: 0 });
+      splatClip.addSdf(splatClip.box);
+      scene.add(splatClip);
+    }
+    splatClip.visible = clip.on;
+    splatClip.box.position.copy(L).add(H).multiplyScalar(0.5);
+    splatClip.box.scale.copy(H).sub(L).multiplyScalar(0.5);
+    splatClip.box.updateMatrixWorld();
+  }
   $("k-info").textContent = clip.on ? `height ${L.z.toFixed(2)} – ${H.z.toFixed(2)} m` +
-    (splat && splat.visible ? " · splats are not clipped" : "") : "";
+    "" : "";
 }
 for (const id of ["k-on", "k-z0", "k-z1", "k-x0", "k-x1", "k-y0", "k-y1"]) $(id).addEventListener("input", updateClip);
 $("k-reset").onclick = () => {

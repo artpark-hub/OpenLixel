@@ -354,7 +354,7 @@ imports PLY and SPZ, so OpenLixel writes those instead.
 | Lixel Studio: panoramas, processing report | ✅ | `--extras`, `output/report.html` |
 | **LCC Studio**: Gaussian splat training | ✅ | 15× faster, but less sharp ([comparison](#gaussian-splats)) |
 | LCC Studio: LCC / LCC2 file format | ❌ | PLY, SPZ and OpenUSD instead (LCC's licence); LCC Studio imports PLY / SPZ |
-| LCC Studio: splat level-of-detail streaming | ❌ | the viewer loads the whole SPZ (fine up to a few million Gaussians); point clouds do stream with LOD |
+| LCC Studio: splat level-of-detail | ✅ / ❌ | rendering LOD (Spark builds an LOD tree and renders within a splat budget); the SPZ is still downloaded in one piece, not paged |
 | **LCC Scene / Model Editor**: crop, clean, classify | ✅ | box and polygon edits in the viewer, applied to every output on the cluster; no brush selection |
 | Mesh / collision mesh | ✅ | coloured TSDF mesh (`--extras`), cropped by the same edits |
 | **Sharing / publishing**: web viewer, measurement | ✅ | static viewer (any host), volume and edits when served from the cluster |
@@ -376,8 +376,8 @@ imports PLY and SPZ, so OpenLixel writes those instead.
   views (`tools/splat_compare.py`). The current suspect is small inconsistencies between camera
   poses, so per-photo pose refinement during training (`--set splat.pose_opt=true`) is being
   evaluated.
-* **Viewer:** splats aren't cut by the clip box and don't preview edits (the edits are still
-  applied to the splat files). Not yet tried on phones or on scans much larger than 400 m.
+* **Viewer:** the clip box cuts splats too, but edits aren't previewed on splats before they
+  are applied. Not yet tried on phones or on scans much larger than 400 m.
 * **Edits** are tested on local-coordinate runs. Georeferenced runs and E57 use the same code
   path, but it hasn't been exercised yet.
 * **Ground classification** depends on the lidar seeing the floor (weak in small rooms).
