@@ -236,7 +236,7 @@ def run(ctx):
                                 refine_stop_iter=int(cfg["iters"] * 0.8), refine_every=100)
     else:
         strategy = DefaultStrategy(refine_start_iter=500, refine_stop_iter=int(cfg["iters"] * cfg.get("refine_stop_frac", 0.5)),
-                                   grow_grad2d=cfg.get("grow_grad2d", 0.0002),
+                                   grow_grad2d=float(cfg.get("grow_grad2d", 0.0002)),
                                    reset_every=3000, refine_every=100, absgrad=cfg.get("absgrad", False))
     state = strategy.initialize_state()
     # per-photo camera pose refinement: one small 6-DoF correction per fisheye frame, shared by its
@@ -248,7 +248,7 @@ def run(ctx):
     Rv = torch.as_tensor(rv, dtype=torch.float32, device=dev)
     pose_on = bool(cfg.get("pose_opt", False))
     dpose = torch.nn.Parameter(torch.zeros(len(frame_of), 6, device=dev))
-    pose_optim = torch.optim.Adam([dpose], lr=cfg.get("pose_lr", 1e-5)) if pose_on else None
+    pose_optim = torch.optim.Adam([dpose], lr=float(cfg.get("pose_lr", 1e-5))) if pose_on else None
     from ..lidar_ba import _so3_exp
 
     def corrected(i, T_cw):

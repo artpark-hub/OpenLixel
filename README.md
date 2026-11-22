@@ -27,11 +27,12 @@ No vendor software, no Windows.
 | 🎯 **Close to Lixel Studio** | Measured against Lixel Studio's own output: floor noise **4.35 mm (Studio 4.57 mm)**, trajectory within 5.3 mm of Studio's over 233 m, CAD-model fit 6.3 vs 5.8 mm ([full comparison](#vs-lixel-studio)) |
 | 🔪 **Clean surfaces** | Best-measurement selection + edge-preserving denoising: walls 3× thinner than the raw scan, without distorting real shapes (checked against a CAD model) |
 | 🎨 **Colour** | Multi-view blending with exposure balancing; colour error within ~3 % of Lixel Studio against real photos |
-| ✨ **Gaussian splats** | Optional `--splat`: lidar-initialised 3D Gaussian Splatting (gsplat) in ~6 min, standard `.ply` for any splat viewer |
+| ✨ **Gaussian splats** | Optional `--splat`: lidar-initialised 3D Gaussian Splatting (gsplat) in ~6 min, written as PLY, SPZ and OpenUSD ([honest comparison with XGRIDS](#gaussian-splats)) |
 | 🚶 **Moving objects removed** | People, the operator and vehicles are detected in 3D (DUFOMap) and in images (YOLO11) and kept out of the map |
-| ⚡ **Fast** | A 9-minute, 106 M-point scan, every stage included, in **6.8 min on one GPU** (stages run in parallel); everything also runs on CPU |
-| 🌍 **Georeferenced** | RTK fixes put the map in UTM/EPSG coordinates (0.7 cm worst error on a synthetic test) |
-| 🌐 **Share it** | Every run ends with a static web viewer: streamed point cloud, Gaussian splat, mesh, scan path, distance/height measurements and links to a saved view. Copy the folder to any web host ([below](#share-and-interoperate)) |
+| ⚡ **Fast** | A 9-minute, 106 M-point scan, every stage included, in **6.8 min on one GPU**. With several GPUs, each running stage gets its own, and batches of scans spread over a cluster. Everything also runs on CPU |
+| 🌍 **Georeferenced** | RTK fixes or surveyed control points put the map in UTM/EPSG coordinates, with the projection's scale factor included |
+| 🌐 **Share it** | Every run ends with a web viewer: streamed point cloud, Gaussian splat, mesh, 360° photos, distance / height / area measurement, clip box and floor-plan slice. It runs from any web host ([below](#share-and-interoperate)) |
+| ✂️ **Edit on the cluster** | Served from the cluster, the viewer measures volume on the full map. Delete, keep or re-classify regions, applied to every output by a GPU job in about 30 s |
 | 🔗 **Open formats** | OGC **3D Tiles** (Cesium, Unreal/Unity), **SPZ** + PLY splats (SuperSplat, Spark, LCC Studio import), **OpenUSD** with the native Gaussian-splat schema (Omniverse, Isaac Sim), E57 |
 | 🔓 **Fully open** | Clean-room `.xbin` reader plus GLIM, DUFOMap, COLMAP and YOLO; nothing from the vendor's software is used |
 
@@ -45,10 +46,11 @@ bash setup/install.sh                          # Python env, GLIM + COLMAP conta
 env/bin/python -m openlixel run /data/scan.xbin -o work/          # -> work/output/map.las
 env/bin/python -m openlixel run /data/scan.xbin -o work/ --extras # + camera refinement, mesh, 360 panoramas
 env/bin/python -m openlixel run /data/scan.xbin -o work/ --splat  # + 3D Gaussian splat (output/splat.ply/.spz)
-env/bin/python -m openlixel serve work/                           # open the web viewer at http://127.0.0.1:8000
+env/bin/python -m openlixel serve work/ --edit                    # viewer at http://127.0.0.1:8000 (+ volume, edits)
 ```
 
-On a PBS cluster: `qsub -v XBIN=/data/scan.xbin,OUT=/data/work,ARGS="--extras" jobs/openlixel.pbs`.
+On a PBS cluster: `qsub -v XBIN=/data/scan.xbin,OUT=/data/work,ARGS="--extras" jobs/openlixel.pbs`
+(4 GPUs by default), or `jobs/submit_batch.sh OUT_ROOT a.xbin b.xbin ... -- --extras --splat` for many scans.
 
 ## Architecture
 
@@ -100,12 +102,12 @@ flowchart LR
 | 8 | `sfm` | refines camera poses against the images *(optional)* | **COLMAP** GPU SIFT, triangulation with lidar poses fixed, per-image PnP |
 | 9 | `colorize` | RGB per point, occlusion aware | kb4 projection, depth buffer, log-domain exposure gains, multi-view blending |
 | 10 | `upsample` | fills sparse planar areas *(optional, rarely needed)* | PCA plane sampling |
-| 11 | `georef` | real-world coordinates from RTK *(skipped without GNSS)* | robust 4-DoF fit of the antenna track |
+| 11 | `georef` | real-world coordinates from RTK *(skipped without GNSS)*; control points via `openlixel georef` | robust 4-DoF fit + the projection's scale factor |
 | 12 | `export` | LAS 1.4 / LAZ + 1 cm copy + trajectory | laspy / lazrs |
 | 13 | `mesh` | coloured triangle mesh *(optional)* | sparse GPU TSDF + marching cubes |
 | 14 | `pano` | gravity-levelled 360° panoramas *(optional)* | dual-fisheye stitching |
 | 15 | `splat` | 3D Gaussian Splatting *(optional, `--splat`)* | **gsplat**, lidar-initialised, standard densification, per-image exposure |
-| 16 | `publish` | web viewer, 3D Tiles, SPZ, OpenUSD scene (reads only `output/`) | octree LOD tiler, SPZ encoder, usd-core |
+| 16 | `publish` | web viewer, 3D Tiles, SPZ, OpenUSD scene, web panoramas (reads only `output/`) | octree LOD tiler, SPZ encoder, usd-core |
 | – | `fuse` | merges several processed scans | yaw search + FFT correlation, robust ICP |
 
 ## Results
@@ -317,7 +319,15 @@ points → 1,718 tiles, splat, mesh, USD) takes about 1.5 min on CPU.
 <table><tr>
 <td><img src="docs/media/viewer_splat.jpg" alt="Gaussian splat of the hall in the web viewer"></td>
 <td><img src="docs/media/viewer_points.jpg" alt="Streamed point cloud of the hall in the web viewer"></td>
-</tr><tr><td align="center"><sub>Gaussian splat (SPZ) in the browser</sub></td><td align="center"><sub>Point cloud (3D Tiles) from the same view</sub></td></tr></table>
+</tr><tr><td align="center"><sub>Gaussian splat (SPZ) in the browser</sub></td><td align="center"><sub>Point cloud (3D Tiles) from the same view</sub></td></tr>
+<tr>
+<td><img src="docs/media/viewer_pano.jpg" alt="Inside a 360 degree photo in the web viewer"></td>
+<td><img src="docs/media/viewer_floorplan.jpg" alt="Floor-plan slice with the scan path, seen from above"></td>
+</tr><tr><td align="center"><sub>Inside a 360° photo, stepping along the scan path</sub></td><td align="center"><sub>Clip box: 1.0–1.6 m floor-plan slice with the scan path</sub></td></tr>
+<tr>
+<td><img src="docs/media/viewer_area.jpg" alt="Area measurement of a floor patch"></td>
+<td><img src="docs/media/viewer_edit.jpg" alt="Edit panel with delete and classify boxes"></td>
+</tr><tr><td align="center"><sub>Area: surface 4.86 m², plan 4.84 m²</sub></td><td align="center"><sub>Edits (red: delete, blue: re-classify), applied on the cluster</sub></td></tr></table>
 
 **Checks:**
 * The SPZ writer was decoded by an independent SPZ implementation (Rust `spz` package).
@@ -335,6 +345,20 @@ points → 1,718 tiles, splat, mesh, USD) takes about 1.5 min on CPU.
 licence (attribution, share-alike, a training-use restriction and PRC law). LCC Studio
 imports PLY and SPZ, so OpenLixel writes those instead.
 
+## Coverage of the XGRIDS software
+
+| XGRIDS tool / feature | OpenLixel | Notes |
+|---|---|---|
+| **Lixel Studio**: SLAM, colour, denoise, LAS/E57 | ✅ | ~90 % of Studio's point-cloud quality on every measure ([table](#vs-lixel-studio)) |
+| Lixel Studio: RTK / control-point georeferencing | ✅ | RTK only tested on synthetic data so far |
+| Lixel Studio: panoramas, processing report | ✅ | `--extras`, `output/report.html` |
+| **LCC Studio**: Gaussian splat training | ✅ | 15× faster, but less sharp ([comparison](#gaussian-splats)) |
+| LCC Studio: LCC / LCC2 file format | ❌ | PLY, SPZ and OpenUSD instead (LCC's licence); LCC Studio imports PLY / SPZ |
+| LCC Studio: splat level-of-detail streaming | ❌ | the viewer loads the whole SPZ (fine up to a few million Gaussians); point clouds do stream with LOD |
+| **LCC Scene / Model Editor**: crop, clean, classify | ✅ | box and polygon edits in the viewer, applied to every output on the cluster; no brush selection |
+| Mesh / collision mesh | ✅ | coloured TSDF mesh (`--extras`), cropped by the same edits |
+| **Sharing / publishing**: web viewer, measurement | ✅ | static viewer (any host), volume and edits when served from the cluster |
+
 ## Limitations and roadmap
 
 * **Trajectory:** a joint lidar bundle adjustment (plane adjustment over all frames, on the
@@ -347,11 +371,17 @@ imports PLY and SPZ, so OpenLixel writes those instead.
   in shape fidelity, so it is optional.
 * **Georeferencing** is verified only on synthetic RTK fixes and synthetic control points;
   none of the test scans had GNSS.
-* **Splat sharpness** trails XGRIDS (see above). We train at about half the camera's native
-  resolution, with a third of the Gaussians and 6 minutes of training.
+* **Splat sharpness** trails XGRIDS (see above). Training at 1.5–2× resolution, with up to 2 M
+  Gaussians or for 4× longer, did *not* close the gap when everything was scored on the same
+  views (`tools/splat_compare.py`). The current suspect is small inconsistencies between camera
+  poses, so per-photo pose refinement during training (`--set splat.pose_opt=true`) is being
+  evaluated.
+* **Viewer:** splats aren't cut by the clip box and don't preview edits (the edits are still
+  applied to the splat files). Not yet tried on phones or on scans much larger than 400 m.
+* **Edits** are tested on local-coordinate runs. Georeferenced runs and E57 use the same code
+  path, but it hasn't been exercised yet.
 * **Ground classification** depends on the lidar seeing the floor (weak in small rooms).
-* **Not implemented:** the native LCC format (see above). For editing, use CloudCompare (point
-  clouds) and SuperSplat (splats); both open our outputs directly.
+* **Not implemented:** the native LCC format (see above).
 * **Large web meshes** are decimated to 1.2 M triangles for the browser
   (`publish.web_mesh_faces`); USD and `mesh.ply` keep the full mesh.
 
@@ -394,12 +424,15 @@ LAS classes: 1 unclassified, 2 ground (noise is dropped by default).
 are matched to the antenna position on the trajectory (lever arm from `extrinsic_rtk.yaml`)
 and the map is written in UTM (zone chosen automatically, or `georef.crs_epsg`) with the CRS
 embedded. The fit includes the projection's scale at the site (UTM grid metres differ from
-ground metres by up to ~1000 ppm). Without RTK, use `openlixel georef WORK --points gcp.csv
---epsg N` with surveyed control points. The CSV columns are `name,x,y,z,E,N,H`, with `x,y,z`
-read off the web viewer's Point tool. It reports per-point residuals and re-georeferences
-the finished outputs in place. Verified on synthetic fixes from a real 395 m trajectory (1.5 cm noise, 5 %
-multipath outliers): heading error 0.004°, worst position error 0.7 cm. Not yet tried on
-real RTK data.
+ground metres by up to ~1000 ppm). Verified on synthetic fixes from a real 395 m trajectory
+(1.5 cm noise, 5 % multipath outliers): heading error 0.004°, worst position error 0.7 cm.
+Not yet tried on real RTK data.
+
+**Without RTK**, use surveyed control points: `openlixel georef WORK --points gcp.csv --epsg N`.
+The CSV columns are `name,x,y,z,E,N,H`, with `x,y,z` read off the web viewer's Point tool. The
+command reports per-point residuals and re-georeferences the finished outputs in place. With
+1 cm survey noise on 5 points of a lab scan, the map landed within 3.7 mm (median) of the
+truth.
 
 ## Evaluation tools
 
@@ -409,13 +442,17 @@ real RTK data.
 | `tools/compare_traj.py REF EST…` | ATE and drift between trajectories (ours, on-board, Lixel Studio) |
 | `tools/crispness.py WORK name=traj\|cloud…` | wall thickness: a quality score that needs no ground truth |
 | `tools/render_compare.py WORK [--ref REF.las]` | renders coloured maps from real camera poses and scores them against photos |
+| `tools/splat_compare.py WORK [--splat …] [--ref …]` | scores splats (ours or another program's SPZ) on the same held-out photos: PSNR / SSIM / LPIPS, registered, plus sharpness |
 | `tools/preview.py MAP.las OUT` | top-down and side quick-look images |
 | `tools/make_media.py` | regenerates the figures in this README |
 
 ## Setup details
 
 * Python 3.12 venv in `env/` with torch (CUDA 12.6), numba, laspy, rosbags, ultralytics,
-  dufomap, pypatchworkpp, scikit-image, pyproj ([`setup/requirements.txt`](setup/requirements.txt)).
+  dufomap, pypatchworkpp, scikit-image, pyproj, gsplat, usd-core, lpips
+  ([`setup/requirements.txt`](setup/requirements.txt)). Web-viewer libraries are vendored in
+  `openlixel/web/vendor/` (refresh with `setup/vendor_web.sh`).
+* Tests: `env/bin/python -m pytest tests -q`. They also run on GitHub Actions on every push.
 * Containers in `containers/`: `koide3/glim_ros2:jazzy_cuda12.5` and `colmap/colmap` (CUDA),
   unpacked to sandboxes so they start instantly where squashfuse is unavailable. CUDA 12.5
   images need NVIDIA driver ≥ 555.
@@ -457,7 +494,9 @@ et al., BSD-3), [COLMAP](https://github.com/colmap/colmap) (J. Schönberger, BSD
 [PyTorch](https://pytorch.org). The web viewer vendors [three.js](https://threejs.org) (MIT),
 [Spark](https://sparkjs.dev) (MIT) and [3DTilesRenderer](https://github.com/NASA-AMMOS/3DTilesRendererJS)
 (Apache-2.0); USD export uses [OpenUSD](https://openusd.org) (`usd-core`, modified Apache 2.0 licence); the SPZ
-writer follows Niantic's [SPZ format](https://github.com/nianticlabs/spz) (MIT). The people/vehicle segmentation stage is optional
+writer follows Niantic's [SPZ format](https://github.com/nianticlabs/spz) (MIT); splat evaluation uses
+[LPIPS](https://github.com/richzhang/PerceptualSimilarity) (BSD-2) and web meshes are simplified with
+[fast-simplification](https://github.com/pyvista/fast-simplification) (MIT). The people/vehicle segmentation stage is optional
 (`--set images.segment=false`) if the AGPL licence of Ultralytics is a concern.
 
 *Lixel, Lixel Kity K1 and Lixel Studio are products of XGRIDS. OpenLixel is an independent
